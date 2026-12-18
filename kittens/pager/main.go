@@ -4,7 +4,6 @@ package pager
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"strings"
 
@@ -29,6 +28,9 @@ func load_config(opts *Options) (*Config, error) {
 	ans.KeyboardShortcuts = config.ResolveShortcuts(ans.KeyboardShortcuts)
 	ans.MouseShortcuts = config.ResolveMouseShortcuts(ans.MouseShortcuts)
 	if _, err := parse_jump_target(ans.Jump_target); err != nil {
+		return nil, err
+	}
+	if _, err := status_style_for(ans); err != nil {
 		return nil, err
 	}
 	return ans, nil
@@ -64,6 +66,11 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	src := NewSource()
 	// only kitty gives the pager images, see images.go
 	src.SetTerminalImages(opts.Role == "scrollback")
+	// the language of the input, empty to detect it, see highlight.go
+	syntax, err := syntax_from_option(opts.Syntax)
+	if err != nil {
+		return 1, err
+	}
 	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers}
 	// the colors change with those of the terminal, see colors.go
 	lp, err := loop.New(loop.ColorSchemeChangeNotifications)
@@ -78,9 +85,18 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		// the start is in the rows of the input, of which the first are read by fits_in_window()
 		in_opts.rows = app.set_start_rows()
 	}
-	// only regular files that are read once are highlighted, see read_input(),
-	// and not the text of a screen, which has wrap markers
-	highlight := opts.Syntax == "auto" && len(args) > 0 && !opts.Follow && opts.Role != "scrollback" && !opts.WrapMarkers
+	// only text that is read once is highlighted, and not the text of a
+	// screen, which has wrap markers, nor STDIN, unless its language is given,
+	// see highlight.go
+	if opts.Syntax != "never" && (len(args) > 0 || syntax != "") && !opts.Follow && opts.Role != "scrollback" && !opts.WrapMarkers {
+		app.file_opts.highlight, app.file_opts.syntax = true, syntax
+		// the path is used to detect the language, which is given for STDIN
+		path := "STDIN"
+		if len(args) > 0 {
+			path = args[0]
+		}
+		in_opts.highlight = &highlight_spec{path: path, syntax: syntax}
+	}
 	if opts.QuitIfOneScreen && !opts.Follow && len(args) < 2 {
 		if fits, err := fits_in_window(input_file, src, in_opts); err != nil || fits {
 			if err == nil {
@@ -89,13 +105,6 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 				_, err = src.WriteTo(os.Stdout)
 			}
 			return utils.IfElse(err == nil, 0, 1), err
-		}
-		if highlight {
-			// highlighting reads the file from its start
-			if _, err = input_file.Seek(0, io.SeekStart); err != nil {
-				return 1, err
-			}
-			src.Clear()
 		}
 	}
 	if len(args) > 0 {
@@ -109,25 +118,18 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	app.regex = opts.Regex
 	app.line_numbers = opts.LineNumbers
 	app.start_commands = start_commands
-	sb_opts, sb_err := scrollbar_options_for(conf.Scrollbar, func(handler func(key, val string) error) error {
-		return config.ReadKittyConfig(handler)
-	})
-	app.scrollbar.opts = sb_opts
-	if sb_err != nil {
-		// as kitty does, the options that are not valid have the defaults
-		app.message = "The scrollbar options of kitty.conf: " + strings.ReplaceAll(sb_err.Error(), "\n", "; ")
-	}
-	mouse_tracking := loop.BUTTONS_AND_DRAG_MOUSE_TRACKING
-	if app.scrollbar.opts != nil && app.scrollbar.opts.hover_matters() {
-		// the scrollbar changes when the mouse is over it
-		mouse_tracking = loop.FULL_MOUSE_TRACKING
-	}
+	// the options of kitty.conf for the scrollbar and hyperlinks, read
+	// again when the window is focused, see kitty_conf.go
+	app.read_kitty_options = func() kitty_options { return read_kitty_options(conf, read_kitty_config) }
+	kitty_opts := app.read_kitty_options()
+	app.use_kitty_options(kitty_opts)
+	app.message = kitty_opts.message()
+	mouse_tracking := kitty_opts.mouse_tracking()
 	// The serials of the events are needed to ask the terminal to open hyperlinks
 	lp.MouseTrackingMode(mouse_tracking).DetailedMouseEvents().ReportKeySerials()
 	lp.OnInitialize = func() (string, error) {
-		if app.scrollbar.opts != nil {
-			lp.QueueWriteString(query_terminal_colors())
-		}
+		// the scrollbar and the automatic colors are derived from them
+		lp.QueueWriteString(query_terminal_colors())
 		lp.SetCursorVisible(false)
 		lp.AllowLineWrapping(false)
 		lp.SetWindowTitle(name)
@@ -138,13 +140,11 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 			lp.SendOverlayReady()
 		}
 		// also queries the capabilities, the colors of the terminal, to
-		// highlight with, so the input is read once they are known
+		// highlight with, so the input is highlighted once they are known
 		if err := app.query_open_url_support(); err != nil {
 			return "", err
 		}
-		if !highlight {
-			app.start_reading(input_file, in_opts)
-		}
+		app.start_reading(input_file, in_opts)
 		if err := app.on_resize(loop.ScreenSize{}, loop.ScreenSize{}); err != nil {
 			return "", err
 		}
@@ -155,14 +155,12 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		if err := app.on_capabilities(); err != nil {
 			return err
 		}
-		if highlight {
-			highlight = false
-			// in the colors of the terminal, which it told of before it
-			// replied, see on_color_scheme_change()
-			app.file_opts.highlight = true
-			in_opts.highlight = app.highlighter(app.document, args[0])
-			app.start_reading(input_file, in_opts)
-		}
+		// in the colors of the terminal, which it told of before it
+		// replied, see on_color_scheme_change(), as did the replies to
+		// the query of its colors, which are used even if it did not
+		// reply to all of them, see on_escape_code()
+		app.update_colors()
+		app.on_colors_known()
 		// which waited for the reply, if the input was read before it
 		return app.run_start_commands()
 	}
@@ -174,6 +172,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		return ""
 	}
 	lp.OnColorSchemeChange = app.on_color_scheme_change
+	lp.OnFocusChange = app.on_focus_change
 	lp.OnResize = app.on_resize
 	lp.OnResumeFromStop = app.on_resume
 	lp.OnWakeup = app.on_wakeup

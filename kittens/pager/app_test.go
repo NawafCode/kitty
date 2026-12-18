@@ -28,6 +28,8 @@ func new_test_app(t *testing.T, src *Source, follow bool) *app {
 	a := new_app(lp, NewConfig(), src, "test", follow)
 	// as if the terminal replied to the queries sent at the start
 	a.terminal_replied = true
+	// the loop is not run, so it cannot have timers
+	a.timers = &idle_timers{}
 	return a
 }
 
@@ -179,6 +181,8 @@ type sim_terminal struct {
 	// the queries of colors written, and the stack of pointer shapes
 	color_queries int
 	pointers      []loop.PointerShape
+	// called with the text drawn, with its escape codes, if not nil
+	on_draw func(x, y int, text string)
 }
 
 // An image placed on a sim_terminal, at a cell, with the keys of the command
@@ -278,7 +282,7 @@ func (self *sim_terminal) write(text string) {
 			self.title = strings.TrimSuffix(title, "\x1b\\")
 			continue
 		}
-		if code == "\x1b]10;?\x1b\\" || code == "\x1b]17;?\x1b\\" || strings.HasPrefix(code, "\x1b]4;") {
+		if slices.Contains([]string{"10", "11", "17", "19"}, strings.TrimSuffix(strings.TrimPrefix(code, "\x1b]"), ";?\x1b\\")) || strings.HasPrefix(code, "\x1b]4;") || strings.HasPrefix(code, "\x1b]21;") {
 			self.color_queries++
 			continue
 		}
@@ -388,6 +392,9 @@ func (self *sim_terminal) clear_screen() {
 }
 
 func (self *sim_terminal) draw(x, y int, text string) {
+	if self.on_draw != nil {
+		self.on_draw(x, y, text)
+	}
 	if g, ok := parse_graphics_command(text); ok {
 		self.place(x, y, g)
 		return
