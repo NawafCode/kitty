@@ -458,10 +458,11 @@ typedef struct {
         DnDCommand metadata;
     } dnd_chunking;
     struct {
-        bool rtl;       // direction set by SCP for the current buffer
-        bool saved_rtl; // SCP direction saved by the bare XTSAVE, terminal-global like saved_modes
+        bool rtl;          // direction set by SCP for the current buffer
+        bool saved_rtl;    // SCP direction saved by the bare XTSAVE, terminal-global like saved_modes
+        bool explicit_off; // true after an explicit CSI 8 l on the current buffer
         struct {
-            bool mBDSM, mBIDI_AUTODETECT, rtl;
+            bool mBDSM, mBIDI_AUTODETECT, rtl, explicit_off;
         } main_stash; // main's controls while alt is active
     } bidi;
     struct BidiMaps *bidi_maps;      // allocated by the first upload of a stamped buffer

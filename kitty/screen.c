@@ -52,7 +52,7 @@
 
 static void init_reported_input_events(ReportedInputEvents *r);
 
-static const ScreenModes empty_modes = {0, .mDECAWM = true, .mDECTCEM = true, .mDECARM = true, .mBDSM = true, .mBIDI_AUTODETECT = true};
+static const ScreenModes empty_modes = {0, .mDECAWM = true, .mDECTCEM = true, .mDECARM = true};
 
 #define CSI_REP_MAX_REPETITIONS 65535u
 // Images at their natural size are at most 10000 pixels tall, so this is
@@ -197,7 +197,6 @@ new_screen_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
             Py_CLEAR(self);
             return NULL;
         }
-        screen_bidi_records_writes_changed(self);
         grman_set_window_id(self->main_grman, self->window_id);
         grman_set_window_id(self->alt_grman, self->window_id);
         self->alt_tabstops = self->main_tabstops + self->columns;
@@ -289,11 +288,6 @@ do_screen_reset(Screen *self, bool is_hard_reset) {
     self->saved_modes = empty_modes;
     detailed_mouse_events_changed(self);
     zero_at_ptr(&self->bidi);
-    if (self->linebuf == self->alt_linebuf) {
-        self->modes.mBIDI_AUTODETECT = false;
-        self->bidi.main_stash.mBDSM = empty_modes.mBDSM;
-        self->bidi.main_stash.mBIDI_AUTODETECT = empty_modes.mBIDI_AUTODETECT;
-    }
     screen_bidi_records_writes_changed(self);
     self->active_hyperlink_id = 0;
     zero_at_ptr(&self->color_profile->overridden);
@@ -2682,6 +2676,15 @@ record_written_line(Screen *self, index_type y, uint8_t record) {
     if (!self->linebuf->line_attrs[y].bidi_stamp) stamp_line_for_bidi(self, y, record);
 }
 
+// Lazily stamps only rows that actually receive an RTL codepoint, keeping the pure ASCII fast path at zero overhead.
+static inline void
+lazy_stamp_bidi_line(Screen *self, index_type y) {
+    if (OPT(force_ltr) || self->bidi.explicit_off) return;
+    const LineAttrs rec = {.bidi_stamp = BIDI_STAMP_IMPLICIT, .bidi_auto = self->linebuf == self->main_linebuf};
+    record_written_line(self, y, rec.val);
+    self->linebuf->line_attrs[y].bidi_may_reorder = true;
+}
+
 static inline void
 bidi_note_may_reorder(Screen *self, index_type y, bool may_reorder) {
     if (may_reorder) self->linebuf->line_attrs[y].bidi_may_reorder = true;
@@ -3612,7 +3615,7 @@ write_wide_cells(CPUCell *dest, char_type ch, const WideCellWords *w) {
 // Not inlined, so that it gets its own register allocation rather than competing
 // with the rest of draw_text_loop_() for registers. It is called once per run.
 __attribute__((noinline)) static size_t
-draw_non_ascii_run(Screen *self, text_loop_state *s, const uint32_t *chars, size_t num_chars) {
+draw_non_ascii_run(Screen *self, text_loop_state *s, const uint32_t *chars, size_t num_chars, bool *saw_rtl) {
     // Batched fast path: draw a run of non-ASCII chars each of which starts a new cell
     // of width one or two in the current line, keeping all state in locals so it is
     // not reloaded for every char. Stops at the first char needing the scalar path:
@@ -3638,6 +3641,7 @@ draw_non_ascii_run(Screen *self, text_loop_state *s, const uint32_t *chars, size
     // lookups that otherwise links every char to the previous one.
     uint32_t cached_seg_key = UINT32_MAX;
     GraphemeSegmentationResult cached_seg = {0};
+    bool rtl = false;
     size_t i = 0;
     for (; i < num_chars; i++) {
         const char_type ch = chars[i];
@@ -3657,6 +3661,7 @@ draw_non_ascii_run(Screen *self, text_loop_state *s, const uint32_t *chars, size
         const uint32_t ch_word = ch & 0x7fffffff;
         uint8_t *dest = (uint8_t *)(cp + x);
         if (width == 1) {
+            if (UNLIKELY((ch - 0x590u) <= (0x8ffu - 0x590u) || (ch >= 0xfb1du && bidi_codepoint_may_reorder(ch)))) rtl = true;
             const uint64_t first = pack_cell_words(ch_word, narrow1);
             memcpy(dest, &first, sizeof(first));
             memcpy(dest + sizeof(first), &narrow2, sizeof(narrow2));
@@ -3673,6 +3678,7 @@ draw_non_ascii_run(Screen *self, text_loop_state *s, const uint32_t *chars, size
         s->prev.y = self->cursor->y;
         s->prev.x = last_x;
         s->prev.cc = cp + last_x;
+        *saw_rtl = rtl;
     }
     return i;
 }
@@ -3757,11 +3763,20 @@ draw_text_loop_(Screen *self, const uint32_t *chars, size_t num_chars, text_loop
             s->line_has_no_multicell = false;
             if (ch > DEL && LIKELY(!self->charset.current && !self->modes.mIRM && self->cursor->x < self->columns) &&
                 !batched_non_ascii_draw_disabled_for_tests) {
-                const size_t n = draw_non_ascii_run(self, s, chars + i, num_chars - i);
+                bool saw_rtl = false;
+                const size_t n = draw_non_ascii_run(self, s, chars + i, num_chars - i, &saw_rtl);
                 if (n) {
                     if (implicit) {
-                        record_written_line(self, self->cursor->y, record);
-                        bidi_note_run(self, self->cursor->y);
+                        if (record) {
+                            record_written_line(self, self->cursor->y, record);
+                            bidi_note_run(self, self->cursor->y);
+                        } else if (UNLIKELY(saw_rtl)) {
+                            lazy_stamp_bidi_line(self, self->cursor->y);
+                        } else {
+                            record_written_line(self, self->cursor->y, 0);
+                        }
+                    } else if (UNLIKELY(saw_rtl)) {
+                        lazy_stamp_bidi_line(self, self->cursor->y);
                     }
                     i += n - 1;
                     continue;
@@ -3864,9 +3879,17 @@ draw_text_loop_(Screen *self, const uint32_t *chars, size_t num_chars, text_loop
             fc->is_multicell = false;
         }
         if (implicit) {
-            record_written_line(self, s->prev.y, record);
-            LineAttrs *a = self->linebuf->line_attrs + s->prev.y;
-            if (!a->bidi_may_reorder && bidi_codepoint_may_reorder(ch)) a->bidi_may_reorder = true;
+            if (record) {
+                record_written_line(self, s->prev.y, record);
+                LineAttrs *a = self->linebuf->line_attrs + s->prev.y;
+                if (!a->bidi_may_reorder && bidi_codepoint_may_reorder(ch)) a->bidi_may_reorder = true;
+            } else if (UNLIKELY(bidi_codepoint_may_reorder(ch))) {
+                lazy_stamp_bidi_line(self, s->prev.y);
+            } else {
+                record_written_line(self, s->prev.y, 0);
+            }
+        } else if (UNLIKELY(bidi_codepoint_may_reorder(ch))) {
+            lazy_stamp_bidi_line(self, s->prev.y);
         }
     }
 #undef init_line
@@ -4634,9 +4657,8 @@ screen_toggle_screen_buffer(Screen *self, bool save_cursor, bool clear_alt_scree
         self->bidi.main_stash.mBDSM = self->modes.mBDSM;
         self->bidi.main_stash.mBIDI_AUTODETECT = self->modes.mBIDI_AUTODETECT;
         self->bidi.main_stash.rtl = self->bidi.rtl;
-        self->modes.mBDSM = empty_modes.mBDSM;
-        self->modes.mBIDI_AUTODETECT = false;
-        self->bidi.rtl = false;
+        self->bidi.main_stash.explicit_off = self->bidi.explicit_off;
+        self->modes.mBDSM = self->modes.mBIDI_AUTODETECT = self->bidi.rtl = self->bidi.explicit_off = false;
         self->linebuf = self->alt_linebuf;
         screen_bidi_records_writes_changed(self);
         self->tabstops = self->alt_tabstops;
@@ -4650,6 +4672,7 @@ screen_toggle_screen_buffer(Screen *self, bool save_cursor, bool clear_alt_scree
         self->modes.mBDSM = self->bidi.main_stash.mBDSM;
         self->modes.mBIDI_AUTODETECT = self->bidi.main_stash.mBIDI_AUTODETECT;
         self->bidi.rtl = self->bidi.main_stash.rtl;
+        self->bidi.explicit_off = self->bidi.main_stash.explicit_off;
         self->linebuf = self->main_linebuf;
         screen_bidi_records_writes_changed(self);
         self->tabstops = self->main_tabstops;
@@ -4718,6 +4741,7 @@ set_mode_from_const(Screen *self, unsigned int mode, bool val) {
         case DECNRCM: break; // we ignore these modes
         case BDSM:
             self->modes.mBDSM = val;
+            self->bidi.explicit_off = !val;
             screen_bidi_records_writes_changed(self);
             break;
         case BIDI_AUTODETECT: self->modes.mBIDI_AUTODETECT = val; break;
