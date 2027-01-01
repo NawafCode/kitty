@@ -46,10 +46,22 @@ opt(
     long_text="""
 The diff command to use. Must contain the placeholder :code:`_CONTEXT_` which
 will be replaced by the number of lines of context. A few special values are allowed:
-:code:`auto` will automatically pick an available diff implementation. :code:`builtin`
-will use the anchored diff algorithm from the Go standard library. :code:`git` will
-use the git command to do the diffing. :code:`diff` will use the diff command to
-do the diffing.
+:code:`builtin` will use the diff implementation that is part of the kitten, which
+is a port of the one in git, and so needs no external programs. :code:`auto` is
+the same as :code:`builtin`. :code:`git` will use the git command to do the
+diffing. :code:`diff` will use the diff command to do the diffing.
+""",
+)
+
+opt(
+    'diff_algorithm',
+    'myers',
+    choices=('myers', 'minimal', 'histogram'),
+    long_text="""
+The algorithm used by the builtin :opt:`diff_cmd`, with the same meaning as the
+git :code:`diff.algorithm` setting. :code:`minimal` spends more time to find the
+smallest possible diff and :code:`histogram` often gives more readable diffs of
+code that has been moved or re-arranged.
 """,
 )
 
@@ -112,6 +124,16 @@ opt(
     long_text="""
 When scrolled past the header of a file, keep the file's name and separator
 pinned to the top of the screen.
+""",
+)
+
+opt(
+    'auto_scroll_speed',
+    '1',
+    option_type='positive_float',
+    long_text="""
+The speed, in lines per second, at which continuous scrolling starts, limited to
+the range from 0.25 to 30. It can be changed while scrolling.
 """,
 )
 
@@ -271,6 +293,19 @@ map(
     'Scroll up',
     'scroll_up up scroll_by -1',
 )
+
+map(
+    'Scroll down continuously',
+    'auto_scroll_down --allow-fallback=shifted,ascii ctrl+j auto_scroll down',
+    long_text="""
+Scroll the text continuously, without any further input. Pressing the key again
+speeds up, the key for the opposite direction slows down, pausing at the slowest
+speed. While scrolling, :kbd:`space` pauses and resumes and :kbd:`esc` stops.
+The keys that scroll, and the mouse wheel, move as usual, without stopping.
+The initial speed is set by :opt:`auto_scroll_speed`.
+""",
+)
+map('Scroll up continuously', 'auto_scroll_up --allow-fallback=shifted,ascii ctrl+k auto_scroll up')
 
 map(
     'Scroll to top',

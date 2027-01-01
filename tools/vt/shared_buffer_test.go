@@ -336,7 +336,7 @@ func run_shared_buffer_test(t *testing.T, test shared_test) {
 			if hb != nil && op.name == "rewrap" {
 				// replaces the history buffer with one of the lines rewrapped to the new width
 				var r resize_result
-				r, err = resize_screen_buffers(NewLineBuf(hb.Xnum(), 4, hb.TextCache()), hb, 8, op_arg[uint](t, op, 0), nil)
+				r, err = resize_screen_buffers(NewLineBuf(hb.Xnum(), 4, hb.TextCache()), hb, 8, op_arg[uint](t, op, 0), nil, nil)
 				hb = r.hb
 			} else if hb != nil {
 				err = run_historybuf_op(t, msg, hb, op)
@@ -404,7 +404,7 @@ func run_line_op(t *testing.T, msg string, line Line, op test_op) (result any, e
 	case "url_end_at":
 		sentinel := rune(op_arg(t, op, 1, uint(0)))
 		next_line := op_arg(t, op, 2, false)
-		return float64(line.URLEndAt(op_arg[uint](t, op, 0), true, sentinel, next_line, false, uint(len(line.Cells)), DefaultURLConfig)), nil
+		return float64(line.URLEndAt(op_arg[uint](t, op, 0), true, sentinel, nil, next_line, false, uint(len(line.Cells)), DefaultURLConfig)), nil
 	case "set_text":
 		text := []rune(op_arg[string](t, op, 0))
 		return nil, line.SetText(text, op_arg[uint](t, op, 1), op_arg[uint](t, op, 2), op_cursor_arg(t, op, 3))

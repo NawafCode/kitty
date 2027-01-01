@@ -27,7 +27,7 @@ from kitty.fast_data_types import ESC_OSC, FILE_TRANSFER_CODE, AES256GCMDecrypt,
 from kitty.types import run_once
 from kitty.typing_compat import ReadableBuffer, WriteableBuffer
 
-from .utils import log_error
+from .utils import MAX_QUEUED_DATA, log_error
 
 EXPIRE_TIME = 10  # minutes
 MAX_ACTIVE_RECEIVES = MAX_ACTIVE_SENDS = 10
@@ -102,14 +102,15 @@ def iter_file_metadata(file_specs: Iterable[tuple[str, str]]) -> Iterator[Union[
         return ans
 
     def add_dir(ftc: FileTransmissionCommand) -> None:
+        # Things that are removed while scanning are skipped
         try:
             lr = os.listdir(ftc.name)
-        except OSError:
+        except FileNotFoundError:
             return
         for entry in lr:
             try:
                 child_ftc = make_ftc(os.path.join(ftc.name, entry), spec_id, parent=ftc.status)
-            except (ValueError, OSError):
+            except (ValueError, FileNotFoundError):
                 continue
             if child_ftc.ftype is FileType.directory:
                 add_dir(child_ftc)
@@ -136,7 +137,11 @@ def iter_file_metadata(file_specs: Iterable[tuple[str, str]]) -> Iterator[Union[
             yield TransmissionError(file_id=spec_id, code='EINVAL', msg='Not a valid filetype')
             continue
         if ftc.ftype is FileType.directory:
-            add_dir(ftc)
+            try:
+                add_dir(ftc)
+            except OSError as err:
+                errname = errno.errorcode.get(err.errno, 'EFAIL') if err.errno is not None else 'EFAIL'
+                yield TransmissionError(file_id=spec_id, code=errname, msg='Failed to read directory', name=err.filename or ftc.name)
 
     def resolve_symlink(ftc: FileTransmissionCommand) -> FileTransmissionCommand:
         if ftc.ftype is FileType.symlink:
@@ -319,7 +324,8 @@ class FileTransmissionCommand:
                 yield base64_encode(val)
             elif k.type is str:
                 if k.metadata.get('base64'):
-                    yield base64_encode(val.encode('utf-8'))
+                    # file names can be arbitrary bytes
+                    yield base64_encode(val.encode('utf-8', 'surrogateescape'))
                 else:
                     yield safe_string(val)
             elif k.type is int:
@@ -348,7 +354,7 @@ class FileTransmissionCommand:
                 setattr(ans, field.name, int(val))
             elif field.type is str:
                 if field.metadata.get('base64'):
-                    sval = base64_decode(val).decode('utf-8')
+                    sval = base64_decode(val).decode('utf-8', 'surrogateescape')
                 else:
                     sval = safe_string(str(val, 'utf-8'))
                 setattr(ans, field.name, sval)
@@ -399,19 +405,29 @@ class PatchFile:
             self._dest_file = tempfile.NamedTemporaryFile(mode='wb', dir=os.path.dirname(os.path.abspath(self.path)), delete=False)
         return self._dest_file
 
-    def close(self) -> None:
+    def close(self, commit: bool = False) -> None:
+        # When commit is False any data written is discarded, leaving the
+        # destination untouched. Never raises an error in that case.
         if self.closed:
             return
         self.closed = True
-        p = self.patcher
+        p, df = self.patcher, self._dest_file
         del self.block_buffer, self.patcher
-        if self._dest_file is not None and not self._dest_file.closed:
-            self._dest_file.close()
-            p.finish_delta_data()
+        try:
+            if commit and df is not None:
+                df.close()
+                p.finish_delta_data()
+                if self.src_file is not None:
+                    os.replace(df.name, self.path)
+                    df = None
+        finally:
+            if df is not None:
+                with suppress(OSError):
+                    df.close()
+                with suppress(OSError):
+                    os.unlink(df.name)
             if self.src_file is not None:
-                os.replace(self.dest_file.name, self.path)
-        if self.src_file is not None and not self.src_file.closed:
-            self.src_file.close()
+                self.src_file.close()
 
     def tell(self) -> int:
         df = self.dest_file
@@ -494,12 +510,16 @@ class DestFile:
     def __repr__(self) -> str:
         return f'DestFile(name={self.name}, file_id={self.file_id}, actual_file={self.actual_file})'
 
-    def close(self) -> None:
+    def close(self, commit: bool = False) -> None:
+        # commit only matters for differential transfers. Other files are
+        # written to directly, so whatever was received remains in them.
         if not self.closed:
             self.closed = True
-            if self.actual_file is not None:
-                self.actual_file.close()
-                self.actual_file = None
+            af, self.actual_file = self.actual_file, None
+            if isinstance(af, PatchFile):
+                af.close(commit)
+            elif af is not None:
+                af.close()
 
     def check_parents(self) -> None:
         # O_NOFOLLOW and friends only protect the final path component. Refuse
@@ -578,7 +598,7 @@ class DestFile:
             self.link_target += data
             self.bytes_written += len(data)
             if is_last:
-                lt = self.link_target.decode('utf-8', 'replace')
+                lt = self.link_target.decode('utf-8', 'surrogateescape')
                 base = self.make_parent_dirs()
                 self.unlink_existing_if_needed(force=True)
                 if lt.startswith('fid:'):
@@ -603,6 +623,9 @@ class DestFile:
                 self.close()
                 self.apply_metadata(is_symlink=True)
         elif self.ftype is FileType.regular:
+            if isinstance(self.actual_file, PatchFile) and not self.actual_file.signature_done:
+                # there is nothing to apply a delta to as yet
+                raise TransmissionError(file_id=self.file_id, msg='Data received before the signature was sent')
             decompressed = self.decompressor(data, is_last=is_last)
             if self.actual_file is None:
                 self.make_parent_dirs()
@@ -614,11 +637,11 @@ class DestFile:
                 af.write(decompressed)
                 self.bytes_written = af.tell()
             if is_last:
-                self.close()
+                self.close(commit=True)
                 self.apply_metadata()
 
 
-def check_bypass(password: str, request_id: str, bypass_data: str) -> bool:
+def check_bypass(password: str, request_id: str, bypass_data: str, window_id: int = 0) -> bool:
     if not password:
         # No bypass password configured, so bypassing confirmation is never allowed.
         # Note that the remote side knows the request id and can perform ECDH using
@@ -626,19 +649,30 @@ def check_bypass(password: str, request_id: str, bypass_data: str) -> bool:
         return False
     protocol, sep, bypass_data = bypass_data.partition(':')
     if protocol == 'kitty-1':
+        from .remote_control import seen_encrypted_commands
+
         try:
             pcmd = json.loads(bypass_data)
             pubkey = pcmd.get('pubkey', '')
             if not pubkey:
                 return False
-            ekey = get_boss().encryption_key
-            d = AES256GCMDecrypt(ekey.derive_secret(b85decode(pubkey)), b85decode(pcmd['iv']), b85decode(pcmd['tag']))
+            boss = get_boss()
+            ekey, not_before = boss.domains.decryption_key_for(boss.window_id_map.get(window_id))
+            d_iv, d_tag = b85decode(pcmd['iv']), b85decode(pcmd['tag'])
+            d = AES256GCMDecrypt(ekey.derive_secret(b85decode(pubkey)), d_iv, d_tag)
             data = d.add_data_to_be_decrypted(b85decode(pcmd['encrypted']), True)
             timestamp, sep, payload = data.decode('utf-8').partition(':')
-            delta = time_ns() - int(timestamp)
-            if abs(delta) > 5 * 60 * 1e9:
+            now = time_ns()
+            delta = now - int(timestamp)
+            if abs(delta) > 5 * 60 * 1e9 or int(timestamp) < not_before:
                 return False
-            return hmac.compare_digest(payload, f'{request_id};{password}')
+            if not hmac.compare_digest(payload, f'{request_id};{password}'):
+                return False
+            # As for remote control commands, a replay has the same iv and tag
+            if err := seen_encrypted_commands.check_and_add(d_iv + d_tag, int(timestamp), now):
+                log_error(err)
+                return False
+            return True
         except Exception as err:
             log_error(f'Invalid file transmission bypass data received: {err}')
             return False
@@ -654,12 +688,12 @@ class ActiveReceive:
     files: dict[str, DestFile]
     accepted: bool = False
 
-    def __init__(self, request_id: str, quiet: int, bypass: str) -> None:
+    def __init__(self, request_id: str, quiet: int, bypass: str, window_id: int = 0) -> None:
         self.id = request_id
         self.bypass_ok: bool | None = None
         if bypass:
             byp = get_options().file_transfer_confirmation_bypass
-            self.bypass_ok = check_bypass(byp, request_id, bypass)
+            self.bypass_ok = check_bypass(byp, request_id, bypass, window_id)
         self.files = {}
         self.last_activity_at = monotonic()
         self.send_acknowledgements = quiet < 1
@@ -674,7 +708,11 @@ class ActiveReceive:
 
     def close(self) -> None:
         for x in self.files.values():
-            x.close()
+            try:
+                x.close()
+            except OSError as err:
+                # the remaining files must still be closed
+                log_error(f'Failed to close {x.name} with error: {err}')
         self.files = {}
 
     def cancel(self) -> None:
@@ -707,11 +745,15 @@ class ActiveReceive:
         try:
             df.write_data(self.files, ftc.data, ftc.action is Action.end_data)
         except Exception:
-            df.failed = True
-            with suppress(Exception):
-                df.close()
+            self.fail_file(ftc.file_id)
             raise
         return df
+
+    def fail_file(self, file_id: str) -> None:
+        df = self.files[file_id]
+        df.failed = True  # any further data for it is discarded
+        with suppress(Exception):
+            df.close()
 
     def commit(self, send_os_error: Callable[[OSError, str, 'ActiveReceive', str], None]) -> None:
         directories = sorted((df for df in self.files.values() if df.ftype is FileType.directory), key=lambda x: len(x.name), reverse=True)
@@ -735,7 +777,7 @@ class SourceFile:
         self.target = b''
         self.open_file: io.BufferedReader | None = None
         if stat.S_ISLNK(self.stat.st_mode):
-            self.target = os.readlink(self.path).encode('utf-8')
+            self.target = os.readlink(self.path).encode('utf-8', 'surrogateescape')
         else:
             self.open_file = open(self.path, 'rb')
             if ftc.compression is Compression.zlib:
@@ -790,13 +832,13 @@ class SourceFile:
 
 
 class ActiveSend:
-    def __init__(self, request_id: str, quiet: int, bypass: str, num_of_args: int) -> None:
+    def __init__(self, request_id: str, quiet: int, bypass: str, num_of_args: int, window_id: int = 0) -> None:
         self.id = request_id
         self.expected_num_of_args = num_of_args
         self.bypass_ok: bool | None = None
         if bypass:
             byp = get_options().file_transfer_confirmation_bypass
-            self.bypass_ok = check_bypass(byp, request_id, bypass)
+            self.bypass_ok = check_bypass(byp, request_id, bypass, window_id)
         self.accepted = False
         self.last_activity_at = monotonic()
         self.send_acknowledgements = quiet < 1
@@ -884,6 +926,7 @@ class FileTransmission:
         self.active_sends: dict[str, ActiveSend] = {}
         self.pending_receive_responses: Deque[FileTransmissionCommand] = deque()
         self.pending_timer: int | None = None
+        self.pump_timer: int | None = None
 
     def callback_after(self, callback: Callable[[int | None], None], timeout: float = 0) -> int | None:
         return add_timer(callback, timeout, False)
@@ -1003,7 +1046,7 @@ class FileTransmission:
             if len(self.active_sends) >= MAX_ACTIVE_SENDS:
                 log_error('New File transmission send with too many active receives, ignoring')
                 return
-            asd = self.active_sends[cmd.id] = ActiveSend(cmd.id, cmd.quiet, cmd.bypass, cmd.size)
+            asd = self.active_sends[cmd.id] = ActiveSend(cmd.id, cmd.quiet, cmd.bypass, cmd.size, self.window_id)
             self.start_send(asd.id)
             return
         if cmd.action is Action.cancel:
@@ -1043,11 +1086,15 @@ class FileTransmission:
             ftc.id = asd.id
             if not self.write_ftc_to_child(ftc, use_pending=False):
                 asd.return_chunk(ftc)
-                self.callback_after(self.pump_sends, 0.05)
+                if self.pump_timer is None:
+                    self.pump_timer = self.callback_after(self.pump_sends, 0.01)
                 break
 
     def pump_sends(self, timer_id: int | None) -> None:
-        for asd in self.active_sends.values():
+        self.pump_timer = None
+        if self.window_id not in get_boss().window_id_map:
+            return
+        for asd in tuple(self.active_sends.values()):
             if asd.metadata_sent:
                 self.pump_send_chunks(asd)
 
@@ -1070,7 +1117,7 @@ class FileTransmission:
             if len(self.active_receives) >= MAX_ACTIVE_RECEIVES:
                 log_error('New File transmission send with too many active receives, ignoring')
                 return
-            ar = self.active_receives[cmd.id] = ActiveReceive(cmd.id, cmd.quiet, cmd.bypass)
+            ar = self.active_receives[cmd.id] = ActiveReceive(cmd.id, cmd.quiet, cmd.bypass, self.window_id)
             self.start_receive(ar.id)
             return
 
@@ -1165,11 +1212,15 @@ class FileTransmission:
             if self.write_ftc_to_child(ar.signature_pending_chunks[0], use_pending=False):
                 ar.signature_pending_chunks.popleft()
             else:
-                self.callback_after(partial(self.transmit_rsync_signature, receive_id), timeout=0.1)
+                if self.window_id in get_boss().window_id_map:
+                    self.callback_after(partial(self.transmit_rsync_signature, receive_id), timeout=0.1)
                 return
-        if not ar.pending_files_to_transmit_signature_of:
+        pending = ar.pending_files_to_transmit_signature_of
+        while pending and pending[0][0].closed:  # the file failed while waiting
+            pending.popleft()
+        if not pending:
             return
-        fs, file_id = ar.pending_files_to_transmit_signature_of[0]
+        fs, file_id = pending[0]
         pos = 0
         buf = memoryview(bytearray(4096))
         is_finished = False
@@ -1177,12 +1228,14 @@ class FileTransmission:
             try:
                 n = fs.next_signature_block(buf[pos:])
             except OSError as err:
-                if ar.send_errors:
-                    self.send_fail_on_os_error(err, 'Failed to read signature', ar, file_id)
+                ar.fail_file(file_id)
+                self.send_fail_on_os_error(err, 'Failed to read signature', ar, file_id)
+                # carry on with the signatures of the remaining files
+                self.callback_after(partial(self.transmit_rsync_signature, receive_id))
                 return
             if not n:
                 is_finished = True
-                ar.pending_files_to_transmit_signature_of.popleft()
+                pending.popleft()
                 break
             pos += n
 
@@ -1228,6 +1281,8 @@ class FileTransmission:
         boss = get_boss()
         window = boss.window_id_map.get(self.window_id)
         if window is not None:
+            if not use_pending and window.screen.write_buf_used > MAX_QUEUED_DATA:
+                return False
             data = tuple(payload.get_serialized_fields(prefix_with_osc_code=True))
             queued = window.screen.send_escape_code_to_child(ESC_OSC, data)
             if not queued:

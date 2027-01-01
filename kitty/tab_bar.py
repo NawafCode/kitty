@@ -65,6 +65,7 @@ class TabBarData(NamedTuple):
     last_focused_window_with_progress_id: int = 0
     session_name: str = ''
     active_session_name: str = ''
+    domain: str = ''
 
 
 class DrawData(NamedTuple):
@@ -393,6 +394,7 @@ def evaluate_title_template(draw_data: DrawData, tab: TabBarData, index: int, ma
         'layout_name': tab.layout_name,
         'session_name': tab.session_name,
         'active_session_name': tab.active_session_name,
+        'domain': tab.domain,
         'num_windows': tab.num_windows,
         'num_window_groups': tab.num_window_groups,
         'title': tab.title,
@@ -599,16 +601,26 @@ def draw_tab_with_fade(
     draw_data: DrawData, screen: Screen, tab: TabBarData, before: int, max_tab_length: int, index: int, is_last: bool, extra_data: ExtraData
 ) -> int:
     orig_bg = screen.cursor.bg
+    first_row = screen.cursor.y
     tab_bg = color_from_int(orig_bg >> 8)
     fade_colors = [as_rgb(color_as_int(alpha_blend(tab_bg, draw_data.default_bg, alpha))) for alpha in draw_data.alpha]
     for bg in fade_colors:
         screen.cursor.bg = bg
         screen.draw(' ')
     screen.cursor.bg = orig_bg
+    attrs = screen.cursor.fg, screen.cursor.bold, screen.cursor.italic
     draw_title(draw_data, screen, tab, index, max(0, max_tab_length - 8))
     extra = screen.cursor.x - before - max_tab_length
     if extra > 0:
-        screen.cursor.x = before
+        # undo any formatting from the title
+        screen.cursor.reset_display_attrs()
+        screen.cursor.bg = orig_bg
+        screen.cursor.fg, screen.cursor.bold, screen.cursor.italic = attrs
+        for y in range(first_row, screen.cursor.y + 1) if screen.cursor.y > first_row else ():
+            # Clear the lines of the title, it is drawn again from its first line
+            screen.cursor.x, screen.cursor.y = 0, y
+            screen.draw(' ' * screen.columns)
+        screen.cursor.x, screen.cursor.y = before, first_row
         draw_title(draw_data, screen, tab, index, max(0, max_tab_length - 4))
         extra = screen.cursor.x - before - max_tab_length
         if extra > 0:

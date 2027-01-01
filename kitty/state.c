@@ -313,6 +313,7 @@ add_os_window(void) {
     zero_at_ptr(ans);
     ans->id = ++global_state.os_window_id_counter;
     ans->tab_bar_render_data.vao_idx = create_cell_vao();
+    ans->key_hint_render_data.vao_idx = -1;
     ans->background_opacity.alpha = OPT(background_opacity);
     ans->created_at = monotonic();
     init_shader_animation_state(ans);
@@ -458,6 +459,10 @@ destroy_window(Window *w) {
     Py_CLEAR(w->url_target_bar_data.last_drawn_title_object_id);
     free(w->url_target_bar_data.buf);
     w->url_target_bar_data.buf = NULL;
+    Py_CLEAR(w->banner.text);
+    Py_CLEAR(w->banner.bar.last_drawn_title_object_id);
+    free(w->banner.bar.buf);
+    w->banner.bar.buf = NULL;
     release_gpu_resources_for_window(w);
     if (w->window_logo.id) {
         decref_window_logo(global_state.all_window_logos, w->window_logo.id);
@@ -652,6 +657,9 @@ free_gpu_resources_for_os_window(OSWindow *w) {
     Py_CLEAR(w->tab_bar_render_data.screen);
     if (w->tab_bar_render_data.vao_idx > -1) free_vao(w->tab_bar_render_data.vao_idx);
     w->tab_bar_render_data.vao_idx = -1;
+    Py_CLEAR(w->key_hint_render_data.screen);
+    if (w->key_hint_render_data.vao_idx > -1) free_vao(w->key_hint_render_data.vao_idx);
+    w->key_hint_render_data.vao_idx = -1;
     free_bgimage(&w->background_image.override, true);
     zero_at_ptr(&w->background_image);
     if (w->indirect_output.framebuffer_id) free_framebuffer(&w->indirect_output.framebuffer_id);
@@ -695,6 +703,8 @@ recreate_gpu_resources_for_os_window(OSWindow *w) {
     }
     if (w->tab_bar_render_data.vao_idx > -1) free_vao(w->tab_bar_render_data.vao_idx);
     w->tab_bar_render_data.vao_idx = -1;
+    if (w->key_hint_render_data.vao_idx > -1) free_vao(w->key_hint_render_data.vao_idx);
+    w->key_hint_render_data.vao_idx = -1;
     free_render_targets_for_os_window(w);
 
     // The new objects have no data, so it must all be sent again
@@ -711,6 +721,7 @@ recreate_gpu_resources_for_os_window(OSWindow *w) {
     }
     w->tab_bar_render_data.vao_idx = create_cell_vao();
     reload_screen_gpu_data(w->tab_bar_render_data.screen);
+    reload_screen_gpu_data(w->key_hint_render_data.screen);
     create_render_targets_for_os_window(w);
     // Uniform buffer binding points are per context too
     bind_shader_globals_to_current_context();
@@ -1207,9 +1218,30 @@ void
 update_ime_state_in_os_window(OSWindow *osw, Window *window, int update_focus) {
     OSWindow *orig = global_state.callback_os_window;
     global_state.callback_os_window = osw;
+    // A new window is focused before it has a screen, and the IME is enabled
+    // for a new screen
+    if (update_focus > 0) update_ime_input(osw, !window->render_data.screen || window->render_data.screen->modes.mIME_INPUT);
     if (update_focus) update_ime_focus(osw, update_focus > 0);
     if (update_focus >= 0 && window->render_data.screen) { update_ime_position(window, window->render_data.screen); }
     global_state.callback_os_window = orig;
+}
+
+void
+update_ime_input_for_window(id_type window_id, bool enabled) {
+    // Only the active window of an OS window receives keys, so only its mode
+    // decides whether the OS window uses the IME
+    for (size_t o = 0; o < global_state.num_os_windows; o++) {
+        OSWindow *osw = global_state.os_windows + o;
+        if (!osw->num_tabs) continue;
+        Tab *tab = osw->tabs + osw->active_tab;
+        if (!tab->num_windows) continue;
+        Window *window = tab->windows + tab->active_window;
+        if (window->id == window_id) {
+            // The window may not have a screen in its render data yet
+            update_ime_input(osw, enabled);
+            return;
+        }
+    }
 }
 
 bool
@@ -1482,6 +1514,35 @@ init_window_render_data(WindowRenderData *d, const WindowGeometry g, Screen *scr
     d->screen = (Screen *)Py_NewRef(screen);
 }
 
+static unsigned
+first_shown_cell(unsigned first, unsigned num_shown, unsigned total, unsigned cursor) {
+    // Move as little as possible to have the cursor in the shown cells
+    if (num_shown >= total) return 0;
+    if (cursor < first) first = cursor;
+    else if (cursor >= first + num_shown) first = cursor - num_shown + 1;
+    return MIN(first, total - num_shown);
+}
+
+bool
+update_crop(WindowRenderData *d, unsigned cell_width, unsigned cell_height) {
+    // Choose which part of a screen larger than its window to show. Returns true if it changed.
+    if (!d->crop.enabled || !d->screen || !cell_width || !cell_height) return false;
+    const Screen *s = d->screen;
+    const unsigned columns = MAX(1u, (d->geometry.right - d->geometry.left) / cell_width);
+    const unsigned lines = MAX(1u, (d->geometry.bottom - d->geometry.top) / cell_height);
+    // Programs that hide the cursor can leave it anywhere. While rendering is
+    // paused the contents being shown are not those the cursor is for.
+    const bool follow_cursor = s->modes.mDECTCEM && !s->paused_rendering.expires_at;
+    d->crop.column = first_shown_cell(d->crop.column, columns, s->columns, follow_cursor ? MIN(s->cursor->x, s->columns - 1) : d->crop.column);
+    d->crop.line = first_shown_cell(d->crop.line, lines, s->lines, follow_cursor ? MIN(s->cursor->y, s->lines - 1) : d->crop.line);
+    // Scrolling back first shows the lines above
+    const unsigned x = d->crop.column * cell_width, y = (d->crop.line - MIN(d->crop.line, s->scrolled_by)) * cell_height;
+    if (x == d->crop.x && y == d->crop.y) return false;
+    d->crop.x = x;
+    d->crop.y = y;
+    return true;
+}
+
 PYWRAP1(set_tab_bar_render_data) {
     WindowGeometry g;
     id_type os_window_id;
@@ -1491,6 +1552,50 @@ PYWRAP1(set_tab_bar_render_data) {
     init_window_render_data(&os_window->tab_bar_render_data, g, screen);
     END_WITH_OS_WINDOW
     Py_RETURN_NONE;
+}
+
+static bool
+key_hint_geometry(const OSWindow *w, const Screen *s, unsigned left, unsigned top, WindowGeometry *g) {
+    const uint64_t width = (uint64_t)s->columns * s->cell_size.width, height = (uint64_t)s->lines * s->cell_size.height;
+    if (!can_show_key_hints(w) || !width || !height || w->viewport_width <= 0 || w->viewport_height <= 0) return false;
+    if (left + width > (unsigned)w->viewport_width || top + height > (unsigned)w->viewport_height) return false;
+    *g = (WindowGeometry){.left = left, .top = top, .right = left + width, .bottom = top + height};
+    return true;
+}
+
+PYWRAP1(test_key_hint_geometry) {
+    extern PyTypeObject Screen_Type;
+    Screen *s;
+    int viewport_width, viewport_height, focused, has_modal_popup;
+    unsigned left, top;
+    PA("O!iippII", &Screen_Type, &s, &viewport_width, &viewport_height, &focused, &has_modal_popup, &left, &top);
+    Window window = {.id = 1};
+    Tab tab = {.windows = &window, .num_windows = 1, .modal_window_id = has_modal_popup ? window.id : 0};
+    OSWindow w = {.tabs = &tab, .num_tabs = 1, .viewport_width = viewport_width, .viewport_height = viewport_height, .is_focused = focused};
+    WindowGeometry g;
+    if (!key_hint_geometry(&w, s, left, top, &g)) Py_RETURN_NONE;
+    return Py_BuildValue("IIII", g.left, g.top, g.right, g.bottom);
+}
+
+PYWRAP1(set_key_hint_render_data) {
+    extern PyTypeObject Screen_Type;
+    id_type os_window_id;
+    PyObject *obj;
+    unsigned left = 0, top = 0;
+    PA("KO|II", &os_window_id, &obj, &left, &top);
+    if (obj != Py_None && !PyObject_TypeCheck(obj, &Screen_Type)) return PyErr_Format(PyExc_TypeError, "Expected a Screen or None");
+    OSWindow *w = os_window_for_id(os_window_id);
+    if (!w) Py_RETURN_FALSE;
+    if (obj == Py_None) {
+        Py_CLEAR(w->key_hint_render_data.screen);
+    } else {
+        Screen *s = (Screen *)obj;
+        WindowGeometry g;
+        if (!w->gpu_surface || !key_hint_geometry(w, s, left, top, &g)) Py_RETURN_FALSE;
+        init_window_render_data(&w->key_hint_render_data, g, s);
+    }
+    w->needs_render = true;
+    Py_RETURN_TRUE;
 }
 
 PYWRAP1(set_window_drag_overlay) {
@@ -1739,6 +1844,27 @@ PYWRAP1(set_window_padding) {
     Py_RETURN_NONE;
 }
 
+PYWRAP1(test_update_crop) {
+    // Returns the first shown column and line after every change of the cursor, visibility of the cursor and scroll position
+    Screen *screen;
+    unsigned columns, lines;
+    PyObject *steps;
+    PA("OIIO!", &screen, &columns, &lines, &PyTuple_Type, &steps);
+    WindowRenderData d = {.geometry = {.left = 5, .top = 7, .right = 5 + columns * 10, .bottom = 7 + lines * 20}, .screen = screen, .crop.enabled = true};
+    RAII_PyObject(ans, PyTuple_New(PyTuple_GET_SIZE(steps)));
+    if (!ans) return NULL;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(steps); i++) {
+        int visible;
+        if (!PyArg_ParseTuple(PyTuple_GET_ITEM(steps, i), "IIpI", &screen->cursor->x, &screen->cursor->y, &visible, &screen->scrolled_by)) return NULL;
+        screen->modes.mDECTCEM = visible;
+        update_crop(&d, 10, 20);
+        PyObject *t = Py_BuildValue("II", d.crop.x / 10, d.crop.y / 20);
+        if (!t) return NULL;
+        PyTuple_SET_ITEM(ans, i, t);
+    }
+    return Py_NewRef(ans);
+}
+
 PYWRAP1(set_window_render_data) {
 #define B(name) &(g.name)
 #define S(name) &(g.spaces.name)
@@ -1746,7 +1872,8 @@ PYWRAP1(set_window_render_data) {
     WindowGeometry g = {0};
     Screen *screen;
     unsigned int cl, ct, cr, cb;
-    PA("KKKOIIIIIIIIIIII",
+    int allow_crop = 0;
+    PA("KKKOIIIIIIIIIIII|p",
        &os_window_id,
        &tab_id,
        &window_id,
@@ -1762,10 +1889,13 @@ PYWRAP1(set_window_render_data) {
        &cl,
        &ct,
        &cr,
-       &cb);
+       &cb,
+       &allow_crop);
 
     WITH_WINDOW(os_window_id, tab_id, window_id);
     init_window_render_data(&window->render_data, g, screen);
+    window->render_data.crop.enabled = allow_crop;
+    if (!allow_crop) zero_at_ptr(&window->render_data.crop);
     osw->needs_mouse_hover_update = true;
     window->size_mismatch_padding.left = cl;
     window->size_mismatch_padding.top = ct;
@@ -1775,6 +1905,20 @@ PYWRAP1(set_window_render_data) {
     Py_RETURN_NONE;
 #undef B
 #undef S
+}
+
+PYWRAP1(show_window_banner) {
+    id_type os_window_id, tab_id, window_id;
+    PyObject *text;
+    double duration;
+    PA("KKKUd", &os_window_id, &tab_id, &window_id, &text, &duration);
+    WITH_WINDOW(os_window_id, tab_id, window_id);
+    Py_XSETREF(window->banner.text, Py_NewRef(text));
+    window->banner.expires_at = monotonic() + s_double_to_monotonic_t(duration);
+    osw->needs_render = true;
+    if (!osw->redraw_count) osw->redraw_count++;
+    END_WITH_WINDOW;
+    Py_RETURN_NONE;
 }
 
 PYWRAP1(update_window_visibility) {
@@ -1869,6 +2013,7 @@ PYWRAP1(os_window_font_size) {
         on_os_window_font_size_change(os_window, new_sz);
         send_prerendered_sprites_for_window(os_window);
         resize_screen(os_window, os_window->tab_bar_render_data.screen, false);
+        resize_screen(os_window, os_window->key_hint_render_data.screen, false);
         for (size_t ti = 0; ti < os_window->num_tabs; ti++) {
             Tab *tab = os_window->tabs + ti;
             for (size_t wi = 0; wi < tab->num_windows; wi++) {
@@ -2191,6 +2336,9 @@ PYWRAP0(destroy_global_data) {
     Py_CLEAR(global_state.boss);
     free(global_state.os_windows);
     global_state.os_windows = NULL;
+    // OS windows can still exist if they were created while quitting
+    global_state.num_os_windows = 0;
+    global_state.capacity = 0;
     Py_RETURN_NONE;
 }
 
@@ -2493,6 +2641,7 @@ static PyMethodDef module_methods[] = {
     MW(add_tab, METH_O),
     MW(add_window, METH_VARARGS),
     MW(update_window_title, METH_VARARGS),
+    MW(show_window_banner, METH_VARARGS),
     MW(remove_tab, METH_VARARGS),
     MW(remove_window, METH_VARARGS),
     MW(detach_window, METH_VARARGS),
@@ -2509,8 +2658,11 @@ static PyMethodDef module_methods[] = {
     MW(set_floating_windows, METH_VARARGS),
     MW(test_sort_windows_by_stacking_order, METH_VARARGS),
     MW(set_tab_bar_render_data, METH_VARARGS),
+    MW(set_key_hint_render_data, METH_VARARGS),
+    MW(test_key_hint_geometry, METH_VARARGS),
     MW(set_window_title_bar_render_data, METH_VARARGS),
     MW(set_window_render_data, METH_VARARGS),
+    MW(test_update_crop, METH_VARARGS),
     MW(set_window_drag_overlay, METH_VARARGS),
     MW(set_window_padding, METH_VARARGS),
     MW(viewport_for_window, METH_VARARGS),

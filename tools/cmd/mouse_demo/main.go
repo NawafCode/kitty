@@ -9,8 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/emmansun/base64"
-
+	"github.com/kovidgoyal/kitty/3rdparty/go/base64"
 	"github.com/kovidgoyal/kitty/tools/tty"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
 )
@@ -648,6 +647,18 @@ func Run(args []string) (rc int, err error) {
 	lp.OnKeyEvent = func(ev *loop.KeyEvent) error {
 		if ev.MatchesPressOrRepeat("esc") || ev.MatchesPressOrRepeat("ctrl+c") {
 			lp.Quit(0)
+		}
+		return nil
+	}
+	lp.OnText = func(chars string, from_key_event, in_bracketed_paste bool) error {
+		if in_bracketed_paste {
+			return nil
+		}
+		switch chars {
+		case "s":
+			return text.start_auto_scroll(lp)
+		case "x":
+			text.stop_auto_scroll(lp)
 		}
 		return nil
 	}

@@ -27,11 +27,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/emmansun/base64"
 	"golang.org/x/sys/unix"
 
 	shm "github.com/kovidgoyal/go-shm/v3"
 	"github.com/kovidgoyal/kitty"
+	"github.com/kovidgoyal/kitty/3rdparty/go/base64"
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/themes"
 	"github.com/kovidgoyal/kitty/tools/tty"
@@ -122,6 +122,19 @@ func parse_kitten_args(found_extra_args []string, username, hostname_for_match s
 	return overrides, literal_env, nil
 }
 
+// The pid of the process that runs the programs in this window, connections are
+// shared by its windows, and what identifies the window to kitty. In windows that
+// belong to a domain it is the pid of the daemon. Empty if not in a kitty window.
+func kitty_window() (pid, id string) {
+	if pid, id = os.Getenv("KITTY_PID"), os.Getenv("KITTY_WINDOW_ID"); pid != "" && id != "" {
+		return pid, pid + "-" + id
+	}
+	if pid, id = os.Getenv("KITTY_DOMAIN_PID"), os.Getenv("KITTY_DOMAIN_WINDOW"); pid != "" && id != "" {
+		return pid, id
+	}
+	return "", ""
+}
+
 func connection_sharing_args(kitty_pid int) ([]string, error) {
 	rd := utils.RuntimeDir()
 	// Bloody OpenSSH generates a 40 char hash and in creating the socket
@@ -171,6 +184,17 @@ func master_responds(ctx context.Context, master_cmd []string, hostname string) 
 	return ctx.Err() == nil
 }
 
+// Provide data to askpass so it can lookup auth settings in ssh.conf
+func set_askpass_lookup_env(hostname_for_match, uname string, overrides []string) {
+	os.Setenv("KITTY_SSH_ASKPASS_HOST", hostname_for_match)
+	os.Setenv("KITTY_SSH_ASKPASS_USER", uname)
+	// Secrets are only for the ssh started by this process, not for the ones
+	// that ssh itself starts to connect to jump hosts
+	os.Setenv("KITTY_SSH_ASKPASS_PID", strconv.Itoa(os.Getpid()))
+	ov, _ := json.Marshal(overrides)
+	os.Setenv("KITTY_SSH_ASKPASS_OVERRIDES", string(ov))
+}
+
 func set_askpass(hostname_for_match, uname string, overrides []string) (need_to_request_data bool) {
 	need_to_request_data = true
 	sentinel := filepath.Join(utils.CacheDir(), "openssh-is-new-enough-for-askpass")
@@ -186,11 +210,7 @@ func set_askpass(hostname_for_match, uname string, overrides []string) (need_to_
 	if err == nil {
 		os.Setenv("SSH_ASKPASS", exe)
 		os.Setenv("KITTY_KITTEN_RUN_MODULE", "ssh_askpass")
-		// Provide data to askpass so it can lookup auth settings in ssh.conf
-		os.Setenv("KITTY_SSH_ASKPASS_HOST", hostname_for_match)
-		os.Setenv("KITTY_SSH_ASKPASS_USER", uname)
-		ov, _ := json.Marshal(overrides)
-		os.Setenv("KITTY_SSH_ASKPASS_OVERRIDES", string(ov))
+		set_askpass_lookup_env(hostname_for_match, uname, overrides)
 		if !need_to_request_data {
 			os.Setenv("SSH_ASKPASS_REQUIRE", "force")
 		}
@@ -212,6 +232,10 @@ type connection_data struct {
 	listen_on          string
 	test_script        string
 	dont_create_shm    bool
+	// There is no tty on the remote host, the data is sent to the STDIN of the bootstrap script
+	read_from_stdin bool
+	// If not nil, files that cannot be copied are skipped, after calling it
+	on_copy_error func(error)
 
 	shm_name         string
 	script_type      string
@@ -219,28 +243,16 @@ type connection_data struct {
 	replacements     map[string]string
 	request_id       string
 	bootstrap_script string
-}
-
-func get_effective_ksi_env_var(x string) string {
-	parts := strings.Split(strings.TrimSpace(strings.ToLower(x)), " ")
-	current := utils.NewSetWithItems(parts...)
-	if current.Has("disabled") {
-		return ""
-	}
-	allowed := utils.NewSetWithItems(kitty.AllowedShellIntegrationValues...)
-	if !current.IsSubsetOf(allowed) {
-		return RelevantKittyOpts().Shell_integration
-	}
-	return x
+	tarfile          string
 }
 
 func serialize_env(cd *connection_data, get_local_env func(string) (string, bool)) (string, string) {
-	ksi := ""
-	if cd.host_opts.Shell_integration == "inherited" {
-		ksi = get_effective_ksi_env_var(RelevantKittyOpts().Shell_integration)
-	} else {
-		ksi = get_effective_ksi_env_var(cd.host_opts.Shell_integration)
+	conf_ksi := func() string { return RelevantKittyOpts().Shell_integration }
+	ksi_setting := cd.host_opts.Shell_integration
+	if ksi_setting == "inherited" {
+		ksi_setting = conf_ksi()
 	}
+	ksi := shell_integration.EffectiveKSIEnvVar(ksi_setting, conf_ksi)
 	env := make([]*EnvInstruction, 0, 8)
 	add_env := func(key, val string, fallback ...string) *EnvInstruction {
 		if val == "" && len(fallback) > 0 {
@@ -266,13 +278,15 @@ func serialize_env(cd *connection_data, get_local_env func(string) (string, bool
 	add_env("COLORTERM", "truecolor")
 	env = append(env, cd.host_opts.Env...)
 	add_env("KITTY_WINDOW_ID", os.Getenv("KITTY_WINDOW_ID"))
+	add_env("KITTY_DOMAIN_WINDOW", os.Getenv("KITTY_DOMAIN_WINDOW"))
 	add_env("WINDOWID", os.Getenv("WINDOWID"))
 	if ksi != "" {
 		add_env("KITTY_SHELL_INTEGRATION", ksi)
 	} else {
 		env = append(env, &EnvInstruction{key: "KITTY_SHELL_INTEGRATION", delete_on_remote: true})
 	}
-	add_non_literal_env("KITTY_SSH_KITTEN_DATA_DIR", cd.host_opts.Remote_dir)
+	// absolute paths are also placed under home/ in the tarball, see make_tarfile()
+	add_non_literal_env("KITTY_SSH_KITTEN_DATA_DIR", strings.TrimLeft(cd.host_opts.Remote_dir, "/"), ".")
 	add_non_literal_env("KITTY_LOGIN_SHELL", cd.host_opts.Login_shell)
 	add_non_literal_env("KITTY_LOGIN_CWD", cd.host_opts.Cwd)
 	if cd.host_opts.Remote_kitty != Remote_kitty_no {
@@ -312,11 +326,8 @@ func make_tarfile(cd *connection_data, get_local_env func(string) (string, bool)
 		}
 		return
 	}
-	for _, ci := range cd.host_opts.Copy {
-		err = ci.get_file_data(add, seen)
-		if err != nil {
-			return nil, err
-		}
+	if err = add_copy_files(cd.host_opts.Copy, add, seen, cd.on_copy_error); err != nil {
+		return nil, err
 	}
 	type fe struct {
 		arcname string
@@ -426,7 +437,7 @@ func prepare_exec_cmd(cd *connection_data) string {
 	// line 1129 of ssh.c and on the remote side sshd.c runs the
 	// concatenated command as shell -c cmd
 	if cd.script_type == "py" {
-		return base64.RawStdEncoding.EncodeToString(utils.UnsafeStringToBytes(strings.Join(cd.remote_args, " ")))
+		return base64.StdEncoding.EncodeToString(utils.UnsafeStringToBytes(strings.Join(cd.remote_args, " ")))
 	}
 	args := make([]string, len(cd.remote_args))
 	for i, arg := range cd.remote_args {
@@ -473,7 +484,7 @@ func prepare_script(script string, replacements map[string]string) string {
 
 func bootstrap_script(cd *connection_data) (err error) {
 	if cd.request_id == "" {
-		cd.request_id = os.Getenv("KITTY_PID") + "-" + os.Getenv("KITTY_WINDOW_ID")
+		_, cd.request_id = kitty_window()
 	}
 	export_home_cmd := prepare_home_command(cd)
 	exec_cmd := ""
@@ -490,8 +501,9 @@ func bootstrap_script(cd *connection_data) (err error) {
 	if err != nil {
 		return err
 	}
+	cd.tarfile = base64.StdEncoding.EncodeToString(tfd)
 	data := map[string]string{
-		"tarfile":  base64.StdEncoding.EncodeToString(tfd),
+		"tarfile":  cd.tarfile,
 		"pw":       pw,
 		"hostname": cd.hostname_for_match, "username": cd.username,
 	}
@@ -527,6 +539,7 @@ func bootstrap_script(cd *connection_data) (err error) {
 	}
 	add_bool(cd.request_data, "REQUEST_DATA")
 	add_bool(cd.echo_on, "ECHO_ON")
+	add_bool(cd.read_from_stdin, "READ_FROM_STDIN")
 	sd := maps.Clone(replacements)
 	if cd.request_data {
 		maps.Copy(sd, sensitive_data)
@@ -653,6 +666,28 @@ func load_color_schemes(names ...string) (ans map[string]map[string]string, err 
 	return
 }
 
+// The colors of the color schemes for each of the system color schemes, those
+// that have no color scheme of their own use fallback
+func color_scheme_payload(fallback, dark, light, no_preference string) (map[string]map[string]any, error) {
+	variants := map[string]string{"dark": dark, "light": light, "no_preference": no_preference}
+	for k, name := range variants {
+		if name == "" {
+			variants[k] = fallback
+		}
+	}
+	settings, err := load_color_schemes(slices.Collect(maps.Values(variants))...)
+	if err != nil {
+		return nil, err
+	}
+	payload := make(map[string]map[string]any, len(variants))
+	for k, name := range variants {
+		if name != "" {
+			payload[k] = themes.ColorSettingsAsSpec(settings[name])
+		}
+	}
+	return payload, nil
+}
+
 // The escape codes to change colors for the remote session, the colors are
 // first pushed onto the color stack so that they can be restored afterwards.
 // If no color schemes for specific system color schemes are configured, the
@@ -661,12 +696,7 @@ func load_color_schemes(names ...string) (ans map[string]map[string]string, err 
 // between them when the system color scheme changes. This requires kitty to
 // receive the push colors escape code, which does not happen with tmux.
 func change_colors(host_opts *Config) (ans string, err error) {
-	variants := map[string]string{
-		"dark": host_opts.Color_scheme_dark, "light": host_opts.Color_scheme_light, "no_preference": host_opts.Color_scheme_no_preference}
-	has_variants := false
-	for _, name := range variants {
-		has_variants = has_variants || name != ""
-	}
+	has_variants := host_opts.Color_scheme_dark != "" || host_opts.Color_scheme_light != "" || host_opts.Color_scheme_no_preference != ""
 	if !has_variants || tui.TmuxSocketAddress() != "" {
 		if host_opts.Color_scheme == "" {
 			return
@@ -677,20 +707,9 @@ func change_colors(host_opts *Config) (ans string, err error) {
 		}
 		return "\033[#P" + themes.ColorSettingsAsEscapeCodes(settings[host_opts.Color_scheme]), nil
 	}
-	for k, name := range variants {
-		if name == "" {
-			variants[k] = host_opts.Color_scheme
-		}
-	}
-	settings, err := load_color_schemes(slices.Collect(maps.Values(variants))...)
+	payload, err := color_scheme_payload(host_opts.Color_scheme, host_opts.Color_scheme_dark, host_opts.Color_scheme_light, host_opts.Color_scheme_no_preference)
 	if err != nil {
 		return "", err
-	}
-	payload := make(map[string]map[string]any, len(variants))
-	for k, name := range variants {
-		if name != "" {
-			payload[k] = themes.ColorSettingsAsSpec(settings[name])
-		}
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -738,7 +757,7 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 	}
 	if len(bad_lines) > 0 {
 		for _, x := range bad_lines {
-			fmt.Fprintf(os.Stderr, "Ignoring bad config line: %s:%d with error: %s", filepath.Base(x.Src_file), x.Line_number, x.Err)
+			fmt.Fprintf(os.Stderr, "Ignoring bad config line: %s:%d with error: %s\n", filepath.Base(x.Src_file), x.Line_number, x.Err)
 		}
 	}
 	if host_opts.Delegate != "" {
@@ -751,9 +770,10 @@ func run_ssh(ssh_args, server_args, found_extra_args []string, ssh_config_channe
 	master_is_alive, master_checked := false, false
 	var control_master_args []string
 	if host_opts.Share_connections {
-		kpid, err := strconv.Atoi(os.Getenv("KITTY_PID"))
+		pid, _ := kitty_window()
+		kpid, err := strconv.Atoi(pid)
 		if err != nil {
-			return 1, fmt.Errorf("Invalid KITTY_PID env var not an integer: %#v", os.Getenv("KITTY_PID"))
+			return 1, fmt.Errorf("Invalid KITTY_PID env var not an integer: %#v", pid)
 		}
 		control_master_args, err = connection_sharing_args(kpid)
 		if err != nil {
@@ -1052,7 +1072,7 @@ func main(cmd *cli.Command, o *Options, args []string) (rc int, err error) {
 	defer cancel()
 	ssh_config_channel := ReadSSHConfig(ctx, ssh_args, server_args[0])
 
-	if os.Getenv("KITTY_WINDOW_ID") == "" || os.Getenv("KITTY_PID") == "" {
+	if _, id := kitty_window(); id == "" {
 		return 1, fmt.Errorf("The SSH kitten is meant to run inside a kitty window")
 	}
 	if !tty.IsTerminal(os.Stdin.Fd()) {

@@ -26,7 +26,7 @@
     if (global_state.debug_font_fallback) { timed_debug_print(__VA_ARGS__); }
 
 typedef enum { LEFT_EDGE = 1, TOP_EDGE = 2, RIGHT_EDGE = 4, BOTTOM_EDGE = 8 } Edge;
-typedef enum { REPEAT_MIRROR, REPEAT_CLAMP, REPEAT_DEFAULT } RepeatStrategy;
+typedef enum { REPEAT_MIRROR, REPEAT_CLAMP, REPEAT_CLAMP_TO_EDGE, REPEAT_DEFAULT } RepeatStrategy;
 typedef enum { WINDOW_NORMAL, WINDOW_FULLSCREEN, WINDOW_MAXIMIZED, WINDOW_MINIMIZED, WINDOW_HIDDEN } WindowState;
 
 typedef struct UrlPrefix {
@@ -94,6 +94,9 @@ typedef struct Options {
     struct {
         bool on_cross, on_drop;
     } focus_follows_mouse;
+    struct {
+        bool block, warn;
+    } harden_graphics_protocol;
     unsigned int hide_window_decorations;
     bool macos_hide_from_tasks, macos_quit_when_last_window_closed, macos_window_resizable, macos_traditional_fullscreen,
         macos_fullscreen_ignore_safe_area_insets, macos_use_physical_screen_frame;
@@ -242,7 +245,18 @@ typedef struct WindowRenderData {
     ssize_t vao_idx;
     WindowGeometry geometry;
     Screen *screen;
+    // When enabled, the screen can be larger than the geometry, in which case
+    // only a part of it, that has the cursor, is shown. x and y are the pixels
+    // of the screen to the left of and above that part, see update_crop().
+    struct {
+        bool enabled;
+        unsigned x, y;
+        // The first shown cell, when not scrolled back
+        unsigned column, line;
+    } crop;
 } WindowRenderData;
+
+bool update_crop(WindowRenderData *d, unsigned cell_width, unsigned cell_height);
 
 typedef struct Click {
     monotonic_t at;
@@ -350,6 +364,12 @@ typedef struct Window {
     monotonic_t last_user_input_at;
     uint32_t last_special_key_pressed;
     WindowBarData title_bar_data, url_target_bar_data;
+    // A message for the user shown at the top of the window until it expires
+    struct {
+        WindowBarData bar;
+        PyObject *text; // NULL when there is none
+        monotonic_t expires_at;
+    } banner;
     id_type redirect_keys_to_overlay;
     struct {
         bool enabled;
@@ -645,6 +665,17 @@ typedef struct OSWindow {
         int x, y, w, h;
         bool is_set, was_maximized;
     } before_fullscreen;
+    // The last size the OS Window had while not fullscreen. Unlike before_fullscreen
+    // this is also up to date when something other than kitty made it fullscreen.
+    struct {
+        int w, h;
+    } windowed_size;
+    // The same for the position, only tracked on X11
+    struct {
+        int x, y;
+        bool is_set, check_scheduled;
+        monotonic_t moved_at;
+    } windowed_position;
     // The message shown when software rendering is used, see draw_software_rendering_banner()
     struct {
         monotonic_t shown_at;
@@ -679,6 +710,7 @@ typedef struct OSWindow {
     bool focused_at_last_render, needs_render, needs_layers;
     unsigned keep_rendering_till_swap;
     WindowRenderData tab_bar_render_data;
+    WindowRenderData key_hint_render_data;
     struct {
         color_type left, right;
     } tab_bar_edge_color;
@@ -711,9 +743,13 @@ typedef struct OSWindow {
     id_type temp_font_group_id;
     enum RENDER_STATE render_state;
     monotonic_t last_render_frame_received_at, render_frame_requested_at, last_rendered_at;
+    monotonic_t last_slow_render_at; // when a frame last took long to draw after its refresh, including parsing the output for it
     // Whether to wake up the main loop when the next render frame arrives, as
     // something is waiting for it, see is_render_deferred_by_frame_pacing()
     bool tick_on_render_frame;
+    // Wait for the rest of the frame period if rendering is needed within a frame of the last render which did not request one
+    bool pace_next_render;
+    unsigned num_quick_renders; // since the last pause of more than a frame
     // Whether a stall in the delivery of render frames has been reported since
     // the last render frame was received, see no_render_frame_received_recently()
     bool render_frame_stall_reported;
@@ -805,6 +841,7 @@ typedef struct GlobalState {
     bool has_render_frames;
     bool debug_rendering, debug_font_fallback;
     bool has_pending_resizes, has_pending_closes;
+    bool parsing_input;
     bool check_for_active_animated_images;
     struct {
         double x, y;
@@ -1013,7 +1050,11 @@ void get_platform_dependent_config_values(void *glfw_window);
 bool draw_window_title(double, double, const char *text, color_type fg, color_type bg, uint8_t *output_buf, size_t width, size_t height, size_t *actual_width);
 uint8_t *draw_single_ascii_char(const char ch, size_t *result_width, size_t *result_height);
 bool is_os_window_fullscreen(OSWindow *);
+bool is_os_window_fullscreen_pending(OSWindow *);
+void get_geometry_before_fullscreen(OSWindow *, int *x, int *y, int *width, int *height);
 void update_ime_focus(OSWindow *osw, bool focused);
+void update_ime_input(OSWindow *osw, bool enabled);
+void update_ime_input_for_window(id_type window_id, bool enabled);
 void update_ime_position(Window *w, Screen *screen);
 bool update_ime_position_for_window(id_type window_id, bool force, int update_focus);
 void update_ime_state_in_os_window(OSWindow *osw, Window *window, int update_focus);
@@ -1074,6 +1115,11 @@ modal_window_id(const OSWindow *osw) {
     return 0;
 }
 
+static inline bool
+can_show_key_hints(const OSWindow *w) {
+    return w->is_focused && !modal_window_id(w);
+}
+
 // The window whose title is used for the OS window when tab is active, this is
 // the active window, unless Python has set a different one, see Tab.title_window.
 // NULL if there is none or that window is no longer in the tab, in which case
@@ -1105,6 +1151,8 @@ void map_pointer_position(const OSWindow *os_window, double *x, double *y);
 void set_os_window_mouse_position(OSWindow *window, double x, double y);
 void swap_window_buffers(OSWindow *w);
 void take_screenshot_of_rectangular_region(OSWindow *os_window, Region region, unsigned char *dst_buf, unsigned *thumb_w, unsigned *thumb_h, bool no_scaling);
+void start_offscreen_rendering(OSWindow *os_window, Tab *tab, bool with_background_image);
+void finish_offscreen_rendering(OSWindow *os_window, Tab *tab, Region region, unsigned char *dst_buf, unsigned *thumb_w, unsigned *thumb_h, bool no_scaling);
 bool current_framebuffer_is_ok(void);
 void request_drop_status_update(OSWindow *osw);
 void register_mimes_for_drop(OSWindow *w, const char **mimes, size_t sz);

@@ -15,11 +15,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/emmansun/base64"
 	"golang.org/x/sys/unix"
 
 	"github.com/kovidgoyal/go-parallel"
 	"github.com/kovidgoyal/kitty"
+	"github.com/kovidgoyal/kitty/3rdparty/go/base64"
 	"github.com/kovidgoyal/kitty/tools/tty"
 	"github.com/kovidgoyal/kitty/tools/utils"
 	"github.com/kovidgoyal/kitty/tools/utils/machine_id"
@@ -67,6 +67,7 @@ type Loop struct {
 	exit_code                              int
 	timers, timers_temp                    []*timer
 	timer_id_counter, write_msg_id_counter IdType
+	written_msg_id                         IdType
 	wakeup_channel                         chan byte
 	panic_channel                          chan error
 	pending_writes                         []write_msg
@@ -141,6 +142,10 @@ type Loop struct {
 
 	// Called on SIGTERM return true if you wish to handle it yourself
 	OnSIGTERM func() (bool, error)
+
+	// Called on SIGTSTP or Ctrl-z return true if you wish to handle it
+	// yourself, in which case the program is not suspended
+	OnSIGTSTP func() (bool, error)
 
 	// Called when capabilities response is received
 	OnCapabilitiesReceived func(TerminalCapabilities) error

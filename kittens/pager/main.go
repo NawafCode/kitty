@@ -3,13 +3,16 @@
 package pager
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/config"
 	"github.com/kovidgoyal/kitty/tools/tty"
+	"github.com/kovidgoyal/kitty/tools/tui/graphics"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
 	"github.com/kovidgoyal/kitty/tools/utils"
 )
@@ -39,6 +42,12 @@ func load_config(opts *Options) (*Config, error) {
 // The entry point of the kitten
 func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	args, start_commands := split_start_commands(args)
+	disabled, bad_allowed := disabled_features(os.Getenv("LESSSECURE"), os.Getenv("PAGERSECURE"), os.Getenv("LESSSECURE_ALLOW"))
+	if disabled&feature_lesskey != 0 {
+		// the config files, pager.conf and kitty.conf, which is read in
+		// several places, run no programs, see secure.go
+		config.SetGenincludeAllowed(false)
+	}
 	conf, err := load_config(opts)
 	if err != nil {
 		return 1, err
@@ -62,6 +71,9 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		name = opts.Title
 	case opts.Role == "scrollback" && len(args) == 0:
 		name = "scrollback"
+	case opts.Role == "man" && len(args) == 0 && os.Getenv("MAN_PN") != "":
+		// the name of the page, such as ls(1), which man-db gives its pager
+		name = os.Getenv("MAN_PN")
 	}
 	src := NewSource()
 	// only kitty gives the pager images, see images.go
@@ -71,14 +83,20 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	if err != nil {
 		return 1, err
 	}
-	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers}
+	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers, live: opts.LiveInput, man_links: opts.Role == "man"}
 	// the colors change with those of the terminal, see colors.go
 	lp, err := loop.New(loop.ColorSchemeChangeNotifications)
 	if err != nil {
 		return 1, err
 	}
 	app := new_app(lp, conf, src, name, opts.Follow)
+	app.disabled = disabled
+	if opts.Role == "man" {
+		// the name of the page, to format it again when the window is resized, see man.go
+		app.show_man_pages(utils.IfElse(len(args) == 0, os.Getenv("MAN_PN"), ""))
+	}
 	app.set_start(opts.Line, opts.CursorLine, opts.CursorColumn)
+	app.live_input = opts.LiveInput
 	// the other files are read without the locator of the rows of the start, see files.go
 	app.file_opts.input = in_opts
 	if opts.WrapMarkers {
@@ -88,7 +106,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	// only text that is read once is highlighted, and not the text of a
 	// screen, which has wrap markers, nor STDIN, unless its language is given,
 	// see highlight.go
-	if opts.Syntax != "never" && (len(args) > 0 || syntax != "") && !opts.Follow && opts.Role != "scrollback" && !opts.WrapMarkers {
+	if opts.Syntax != "never" && (len(args) > 0 || syntax != "") && !opts.Follow && opts.Role == "pager" && !opts.WrapMarkers {
 		app.file_opts.highlight, app.file_opts.syntax = true, syntax
 		// the path is used to detect the language, which is given for STDIN
 		path := "STDIN"
@@ -97,7 +115,10 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		}
 		in_opts.highlight = &highlight_spec{path: path, syntax: syntax}
 	}
-	if opts.QuitIfOneScreen && !opts.Follow && len(args) < 2 {
+	// shared by fits_in_window() and the reading of the rest of the input
+	in_opts.decoders = new_input_decoders(in_opts)
+	// live input does not end, so whether it fits is not known
+	if opts.QuitIfOneScreen && !opts.Follow && !opts.LiveInput && len(args) < 2 {
 		if fits, err := fits_in_window(input_file, src, in_opts); err != nil || fits {
 			if err == nil {
 				// the input as it is, as less does, so that the terminal wraps
@@ -123,7 +144,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	app.read_kitty_options = func() kitty_options { return read_kitty_options(conf, read_kitty_config) }
 	kitty_opts := app.read_kitty_options()
 	app.use_kitty_options(kitty_opts)
-	app.message = kitty_opts.message()
+	app.message = strings.Join(utils.Filter([]string{kitty_opts.message(), bad_allowed}, func(x string) bool { return x != "" }), "; ")
 	mouse_tracking := kitty_opts.mouse_tracking()
 	// The serials of the events are needed to ask the terminal to open hyperlinks
 	lp.MouseTrackingMode(mouse_tracking).DetailedMouseEvents().ReportKeySerials()
@@ -135,6 +156,11 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		lp.SetWindowTitle(name)
 		lp.QuerySmoothScrolling()
 		lp.QueryHorizontalSmoothScrolling()
+		queries := strings.Builder{}
+		if err := app.zstd.WriteQueries(&queries, graphics.GraphicsCommand{}, zstd_query_id); err != nil {
+			return "", err
+		}
+		lp.QueueWriteString(queries.String())
 		if opts.Role == "scrollback" {
 			// kitty then gives the pager the images of the scrollback, on the screen used, see images.go
 			lp.SendOverlayReady()
@@ -175,6 +201,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	lp.OnFocusChange = app.on_focus_change
 	lp.OnResize = app.on_resize
 	lp.OnResumeFromStop = app.on_resume
+	lp.OnSIGTSTP = app.on_stop
 	lp.OnWakeup = app.on_wakeup
 	lp.OnKeyEvent = app.on_key_event
 	lp.OnText = app.on_text
@@ -193,26 +220,40 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	if e := app.input_error.Load(); e != nil {
 		return 1, *e
 	}
-	if opts.DumpOnExit {
-		rows, err := app.view.RenderText()
-		if err == nil {
-			err = write_rows(rows)
-		}
-		if err != nil {
+	if opts.DumpOnExit != "none" {
+		if err = app.dump(opts.DumpOnExit == "full", os.Stdout); err != nil {
 			return 1, err
 		}
 	}
 	return
 }
 
-// Write the rows to STDOUT, one below the other
-func write_rows(rows []string) error {
-	var b strings.Builder
-	for _, row := range rows {
-		b.WriteString(row)
-		b.WriteString("\n")
+// Write the text of the document shown to w on quitting, as it is, so that
+// the terminal wraps its lines, all of it if full is set, else from its start
+// to the end of the last line shown, see --dump-on-exit
+func (self *app) dump(full bool, w io.Writer) error {
+	var b bytes.Buffer
+	if full {
+		if _, err := self.src.WriteTo(&b); err != nil {
+			return err
+		}
+	} else {
+		lines, err := self.view.LinesToEndOfShown()
+		if err != nil {
+			return err
+		}
+		if _, err = self.src.WriteLinesTo(&b, lines); err != nil {
+			return err
+		}
 	}
-	_, err := os.Stdout.WriteString(b.String())
+	if b.Len() > 0 && !bytes.HasSuffix(b.Bytes(), []byte{'\n'}) {
+		b.WriteByte('\n')
+	}
+	if bytes.IndexByte(b.Bytes(), 0x1b) > -1 {
+		// formatting or a hyperlink left on would apply to what comes after
+		b.WriteString("\x1b[m\x1b]8;;\x1b\\")
+	}
+	_, err := w.Write(b.Bytes())
 	return err
 }
 

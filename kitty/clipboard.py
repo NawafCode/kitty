@@ -379,7 +379,8 @@ class ClipboardRequestManager:
         self.window_id = window_id
         self.currently_asking_permission_for: ReadRequest | None = None
         self.in_flight_write_request: WriteRequest | None = None
-        self.osc52_in_flight_write_requests: dict[ClipboardType, WriteRequest] = {}
+        # the requests of an OSC 52 write that is being received in parts
+        self.osc52_in_flight_write_requests: dict[ClipboardType, WriteRequest] | None = None
         self.granted_passwords: dict[str, GrantedPermission] = {}
 
     def parse_osc_5522(self, data: memoryview) -> None:
@@ -505,28 +506,44 @@ class ClipboardRequestManager:
         else:
             where = str(data, 'utf-8', 'replace')
             data = data[len(data) :]
-        destinations = {ClipboardType.from_osc52_where_field(where) for where in where or 's0'}
-        destinations.discard(ClipboardType.unknown)
-        if len(data) == 1 and data.tobytes() == b'?':
-            for d in destinations:
-                rr = ReadRequest(is_primary_selection=d is ClipboardType.primary_selection)
-                self.handle_read_request(rr)
-        else:
-            for d in destinations:
-                wr = self.osc52_in_flight_write_requests.get(d)
-                if wr is None:
-                    wr = self.osc52_in_flight_write_requests[d] = WriteRequest(d is ClipboardType.primary_selection)
-                try:
-                    wr.add_base64_data(data)
-                except ValueError as e:
-                    # OSC 52 has no way to report errors to the client so just
-                    # discard the entire request
-                    log_error(f'Ignoring OSC 52 clipboard write request as it is not valid base64. Error: {e}')
-                if is_partial:
-                    return
-                self.osc52_in_flight_write_requests.pop(d, None)
-                if not wr.aborted:
-                    self.handle_write_request(wr)
+        requests = self.osc52_in_flight_write_requests
+        if requests is None or where:
+            # a new request, any incomplete write is abandoned
+            destinations = {ClipboardType.from_osc52_where_field(where) for where in where or 's0'}
+            destinations.discard(ClipboardType.unknown)
+            if len(data) == 1 and data.tobytes() == b'?':
+                self.osc52_in_flight_write_requests = None
+                for d in destinations:
+                    rr = ReadRequest(is_primary_selection=d is ClipboardType.primary_selection)
+                    self.handle_read_request(rr)
+                return
+            requests = {d: WriteRequest(d is ClipboardType.primary_selection) for d in destinations}
+        # else this is the rest of a write that was too long to be sent in one
+        # piece, it has an empty where field, see continue_osc_52() in vt-parser.c
+        error = ''
+        for wr in requests.values():
+            try:
+                wr.add_base64_data(data)
+            except ValueError as e:
+                # OSC 52 has no way to report errors to the client so just
+                # discard the entire request
+                error = str(e)
+        if error:
+            # once for all destinations, they all received the same data
+            log_error(f'Ignoring OSC 52 clipboard write request as it is not valid base64. Error: {error}')
+        if is_partial:
+            self.osc52_in_flight_write_requests = requests
+            return
+        self.osc52_in_flight_write_requests = None
+        for wr in requests.values():
+            if not wr.aborted:
+                self.handle_write_request(wr)
+
+    def abandon_incomplete_osc52_write(self) -> None:
+        # Called when the parser is reset, so the rest of an OSC 52 write that
+        # was being received in parts will never arrive. Without this a later
+        # OSC 52 with an empty where field would be taken as its continuation.
+        self.osc52_in_flight_write_requests = None
 
     def handle_write_request(self, wr: WriteRequest) -> None:
         wr.flush_base64_data()
@@ -659,25 +676,21 @@ class ClipboardRequestManager:
     def fulfill_read_request(self, rr: ReadRequest, allowed: bool = True) -> None:
         if rr.protocol_type is ProtocolType.osc_52:
             return self.fulfill_legacy_read_request(rr, allowed)
-        w = get_boss().window_id_map.get(self.window_id)
-        if w is None:
-            return
         cp = get_boss().primary_selection if rr.is_primary_selection else get_boss().clipboard
         if not cp.enabled:
-            w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(status='ENOSYS'))
+            self.send_read_response(rr, [rr.encode_response(status='ENOSYS')])
             return
         if not allowed:
-            w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(status='EPERM'))
+            self.send_read_response(rr, [rr.encode_response(status='EPERM')])
             return
-        w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(status='OK'))
+        responses = [rr.encode_response(status='OK')]
 
         current_mime = ''
 
         def write_chunks(data: bytes) -> None:
-            assert w is not None
             mv = memoryview(data)
             while mv:
-                w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(payload=mv[:READ_RESPONSE_CHUNK_SIZE], mime=current_mime))
+                responses.append(rr.encode_response(payload=mv[:READ_RESPONSE_CHUNK_SIZE], mime=current_mime))
                 mv = mv[READ_RESPONSE_CHUNK_SIZE:]
 
         for mime in rr.mime_types:
@@ -686,20 +699,27 @@ class ClipboardRequestManager:
                 payload = ' '.join(cp.get_available_mime_types_for_paste()).encode('utf-8')
                 if payload:
                     payload += b'\n'
-                w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(payload=payload, mime=current_mime))
+                responses.append(rr.encode_response(payload=payload, mime=current_mime))
                 continue
             try:
                 cp.get_mime(mime, write_chunks)
             except Exception as e:
                 log_error(f'Failed to read requested mime type {mime} with error: {e}')
-        w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(status='DONE'))
+        responses.append(rr.encode_response(status='DONE'))
+        self.send_read_response(rr, responses)
+
+    def send_read_response(self, rr: ReadRequest, responses: list[bytes]) -> None:
+        if (w := get_boss().window_id_map.get(self.window_id)) is None:
+            return
+        # sent all at once so that replies to later queries cannot overtake it
+        if not w.screen.send_large_reply_to_child(ESC_OSC, responses):
+            log_error('Not sending clipboard data to a program that has not yet read what it was previously sent')
+            w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(status='EBUSY'))
 
     def reject_read_request(self, rr: ReadRequest) -> None:
         if rr.protocol_type is ProtocolType.osc_52:
             return self.fulfill_legacy_read_request(rr, False)
-        w = get_boss().window_id_map.get(self.window_id)
-        if w is not None:
-            w.screen.send_escape_code_to_child(ESC_OSC, rr.encode_response(status='EPERM'))
+        self.send_read_response(rr, [rr.encode_response(status='EPERM')])
 
     def fulfill_legacy_read_request(self, rr: ReadRequest, allowed: bool = True) -> None:
         cp = get_boss().primary_selection if rr.is_primary_selection else get_boss().clipboard
@@ -709,7 +729,9 @@ class ClipboardRequestManager:
             if cp.enabled and allowed:
                 text = cp.get_text()
             loc = 'p' if rr.is_primary_selection else 'c'
-            w.screen.send_escape_code_to_child(ESC_OSC, encode_osc52(loc, text))
+            # OSC 52 cannot report errors, so reply as if the clipboard is empty
+            if not w.screen.send_large_reply_to_child(ESC_OSC, [encode_osc52(loc, text).encode('ascii')]):
+                w.screen.send_escape_code_to_child(ESC_OSC, encode_osc52(loc, ''))
 
     def ask_to_read_clipboard(self, rr: ReadRequest) -> None:
         if rr.mime_types == (TARGETS_MIME,):
@@ -746,4 +768,4 @@ class ClipboardRequestManager:
         if self.in_flight_write_request is not None:
             self.close_permission_dialog(self.in_flight_write_request)
             self.in_flight_write_request = None
-        self.osc52_in_flight_write_requests.clear()
+        self.abandon_incomplete_osc52_write()

@@ -110,7 +110,17 @@ class Selection(BaseTest):
         t('iosevka fixed', 'Iosevka-Fixed', 'Semibold', reg='', bi='Semibold-Italic', allow_missing_in_ci=True)
         t('iosevka term', 'Iosevka-Term', 'Semibold', reg='', bi='Semibold-Italic', allow_missing_in_ci=True)
         t('fantasque sans mono', 'FantasqueSansMono')
-        t('jetbrains mono', 'JetBrainsMono', 'SemiBold')
+        # the variable fonts are picked when installed alongside the static ones, as by the homebrew cask
+        t(
+            'jetbrains mono',
+            'JetBrainsMono',
+            'SemiBold',
+            alternate=(
+                ('JetBrainsMono-Regular', 'JetBrainsMono-Regular_SemiBold', 'JetBrainsMono-Italic', 'JetBrainsMono-Italic_SemiBold-Italic')
+                if is_macos
+                else ('JetBrainsMono-Regular', 'JetBrainsMono-SemiBold', 'JetBrainsMonoItalic-Italic', 'JetBrainsMonoItalic-SemiBoldItalic')
+            ),
+        )
         t('consolas', 'Consolas', reg='', allow_missing_in_ci=True)
         if has('cascadia code'):
             if is_macos:
@@ -454,6 +464,16 @@ print(json.dumps({
         self.ae(result['medium'], ['KittyTestCollectionA', 400 if is_macos else 0])
         self.ae(result['bold'], ['KittyTestCollectionB', 700 if is_macos else 1])
         self.ae(result['named_styles'], [['Regular', 'Bold'], ['Regular', 'Heavy']])
+
+    def test_choose_fonts_backend(self):
+        # Importing the backend and rendering a sample is what the choose-fonts kitten does on startup
+        from kittens.choose_fonts.backend import render_face_sample
+
+        opts = Options()
+        opts.font_family = parse_font_spec('monospace')
+        desc = get_font_files(opts)['medium']
+        bitmap, metadata = render_face_sample(desc, opts, 96.0, 96.0, 64, 32)
+        self.ae(len(bitmap), 4 * 64 * metadata['canvas_height'])
 
     def test_invalid_font_feature(self):
         with self.assertRaises(ValueError) as cm:
@@ -1085,9 +1105,10 @@ class Rendering(FontBaseTest):
         self.ae(concat_cells(1, 1, False, (bytes((0x80,)),), 0x102030), bytes((0x87, 0x8F, 0x97, 0xFF)))
         self.ae(concat_cells(0, 1, True, (b'',)), b'')
 
-    def cell_alpha(self, font_name, text, ppem):
+    def cell_alpha(self, font_name, text, ppem, italic=False):
         "The alpha of the pixels of the first cell of text, and the cell width and height"
-        with setup_for_testing(size=ppem, dpi=72.0, main_face_path=self.path_for_font(font_name)) as (sprites, cell_width, cell_height):
+        path = self.path_for_font(font_name)
+        with setup_for_testing(size=ppem, dpi=72.0, main_face_path=path, main_face_is_italic=italic) as (sprites, cell_width, cell_height):
             s = Screen(None, 1, 4)
             s.draw(text)
             line = s.line(0)
@@ -1137,6 +1158,51 @@ class Rendering(FontBaseTest):
         # The rescaled glyph is moved into the cell so that the marks are
         # not cut off and it spans the whole cell.
         self.assertGreaterEqual(width, cell_width - 1)
+
+    def test_italic_left_overhang_is_cropped_once(self):
+        # These glyphs start to the left of their cell and are a little wider
+        # than it, so they are cropped rather than rescaled. Italic faces are
+        # cropped by different code, but must give the same result as upright
+        # ones.
+        if is_macos:
+            self.skipTest('Glyphs are not cropped this way by CoreText')
+        for font_name, char, ppem in (
+            ('FiraCode-Medium.otf', 'Ἠ', 64),
+            ('LiberationMono-Regular.ttf', 'Ὶ', 64),
+            ('DejaVuSansMono.ttf', 'Έ', 64),
+        ):
+            with self.subTest(font=font_name, char=char):
+                upright, cell_width, _ = self.cell_alpha(font_name, char, ppem)
+                italic = self.cell_alpha(font_name, char, ppem, italic=True)[0]
+
+                def columns(alpha):
+                    return [alpha[x::cell_width] for x in range(cell_width)]
+
+                self.assertTrue(any(upright))
+                self.ae(columns(upright), columns(italic))
+
+    def test_aligned_scaled_text_is_not_cut_off(self):
+        # These glyphs extend past their advance, so aligning them by their
+        # advance would push their right edge out of the cell
+        for font_name, char in (('ComfyCode-Regular.ttf', 'Ὂ'), ('LiberationMono-Regular.ttf', 'Ὂ')):
+            path = self.path_for_font(font_name)
+            with (
+                self.subTest(font=font_name, char=char),
+                setup_for_testing(size=32, dpi=72.0, main_face_path=path) as (sprites, cell_width, _),
+            ):
+
+                def ink(horizontal_align):
+                    s = Screen(None, 2, 4)
+                    draw_multicell(s, char, width=1, subscale_n=3, subscale_d=4, horizontal_align=horizontal_align)
+                    line = s.line(0)
+                    test_render_line(line)
+                    pos = sprite_idx_to_pos(line.sprite_at(0) & 0x7FFFFFFF, setup_for_testing.xnum, setup_for_testing.ynum)
+                    return sum(p & 0xFF for p in array.array('I', sprites[pos]))
+
+                left = ink(0)
+                self.assertGreater(left, 0)
+                self.ae(ink(1), left)  # right
+                self.ae(ink(2), left)  # centered
 
     def test_marks_move_with_rescaled_glyph(self):
         # When Ὦ is rescaled and moved into its cell, a combining dot below it
@@ -1436,10 +1502,14 @@ class Rendering(FontBaseTest):
                 face = get_fallback_font(text, False, False)
             except ValueError:
                 continue
-            # one reference held by the FontGroup, one by face, one by the
-            # argument to getrefcount()
-            self.assertGreaterEqual(sys.getrefcount(face), 3, f'get_fallback_font() returned a borrowed reference for {text!r}')
-            del face
+            # Each call must add a reference. Compare counts rather than use an
+            # absolute value, as since Python 3.14 the argument to getrefcount()
+            # can be a borrowed reference that is not counted.
+            before = sys.getrefcount(face)
+            again = get_fallback_font(text, False, False)
+            self.assertIs(again, face)
+            self.assertEqual(sys.getrefcount(face), before + 1, f'get_fallback_font() returned a borrowed reference for {text!r}')
+            del face, again
             # the Face must still be usable via the FontGroup
             self.assertIsInstance(get_fallback_font(text, False, False).postscript_name(), str)
             break
@@ -1546,6 +1616,12 @@ class Rendering(FontBaseTest):
         q = {(0, 30): 'a', (10, 10): 'b', (11, 11): 'b', (2, 2): 'c', (1, 1): 'c'}
         self.ae(coalesce_symbol_maps(q), {(0, 0): 'a', (1, 2): 'c', (3, 9): 'a', (10, 11): 'b', (12, 30): 'a'})
 
+        # The last rule cannot change any code point outside its own range.
+        q = {(1, 26): 'a', (7, 8): 'b', (1, 3): 'a'}
+        self.ae(coalesce_symbol_maps(q), {(1, 6): 'a', (7, 8): 'b', (9, 26): 'a'})
+        q = {(2, 7): 'a', (4, 5): 'b', (1, 6): 'c'}
+        self.ae(coalesce_symbol_maps(q), {(1, 6): 'c', (7, 7): 'a'})
+
 
 class LargeFontRendering(FontBaseTest):
     # With large cells and a small subscale, the scratch area used to render into a smaller
@@ -1568,6 +1644,28 @@ class LargeFontRendering(FontBaseTest):
         self.assertLess(test_canvas_size(), 3 * image_size)
         sprites = (self.sprites[sprite_idx_to_pos(line.sprite_at(x), setup_for_testing.xnum, setup_for_testing.ynum)] for x in range(n))
         self.assertTrue(any(any(sprite) for sprite in sprites), 'the group was not rendered')
+
+
+class PrivateUseRendering(FontBaseTest):
+    # scaled to the cell height of the main face, this glyph spans the space after it
+    pua = '\ue0a0'
+    symbol_map = {(ord(pua), ord(pua)): 'FiraCode-Medium.otf'}
+    font_name = 'CascadiaCode-Regular.otf'
+
+    def test_wide_space_after_private_use_char(self):
+        def sprites(space):
+            s = self.create_screen(cols=10, lines=1, scrollback=0)
+            parse_bytes(s, f'{self.pua}{space}ab'.encode())
+            line = s.line(0)
+            test_render_line(line)
+            return [line.sprite_at(x) for x in range(s.columns)]
+
+        narrow = sprites('\x1b]66;w=1; \a')
+        self.assertTrue(narrow[1])
+        for width in (2, 3):
+            wide = sprites(f'\x1b]66;w={width}; \a')
+            self.ae(wide[1 + width : 3 + width], narrow[2:4])
+            self.assertFalse(any(wide[1 : 1 + width]))
 
 
 class BidiRenderingBase(FontBaseTest):

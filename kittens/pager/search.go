@@ -5,6 +5,7 @@ package pager
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -99,12 +100,21 @@ func has_upper_case_text(query string, regex bool) bool {
 	return false
 }
 
-// The non-empty matches of the regular expression in the text of a line, at
-// most the first most of them if most is not negative. Empty matches count
-// towards most, so only use it with expressions that cannot match empty text.
+// Whether an empty match of the expression in a line without text is one to
+// find, as for ^$. It is not if the expression also matches no text in a line
+// that has some, as x* and ^ do, which would find every blank line. The line
+// it is tried on is a char from a private use area, which queries do not have.
+func finds_blank_lines(re *regexp.Regexp) bool {
+	return !slices.ContainsFunc(re.FindAllStringIndex("\ue000", -1), func(m []int) bool { return m[0] == m[1] })
+}
+
+// The matches of the regular expression in the text of a line, at most the
+// first most of them if most is not negative. Matches are not empty, except
+// in a line without text, see finds_blank_lines(). Empty matches count towards
+// most, so only use it with expressions that cannot match empty text.
 func find_in_line(re *regexp.Regexp, line int, text []byte, ans []Match, most int) []Match {
 	for _, m := range re.FindAllIndex(text, most) {
-		if m[1] > m[0] {
+		if m[1] > m[0] || len(text) == 0 && finds_blank_lines(re) {
 			ans = append(ans, Match{line, m[0], m[1]})
 		}
 	}
@@ -173,9 +183,7 @@ type Search struct {
 	src    *Source
 	// The most matches that are kept, see max_matches
 	limit int
-	// Whether input that is only printable ASCII chars and newlines is
-	// searched without laying it out, see run_plain(), which tests turn off
-	// to compare the results
+	// Whether to use run_plain(), which tests turn off to compare the results
 	plain bool
 
 	lock sync.Mutex
@@ -214,8 +222,7 @@ func new_search(src *Source, query string, regex, case_sensitive bool) (*Search,
 
 // Find the lines that do not match, before the search is run
 func (self *Search) invert() {
-	// lines are found by their text
-	self.Invert, self.plain = true, false
+	self.Invert = true
 }
 
 // A search of the source for what the search searches for, to be run
@@ -251,6 +258,8 @@ type line_scanner struct {
 	// hyperlinks, if with_ansi is set, see filter.go
 	with_ansi bool
 	ansi      []string
+	// Whether it is known that there is no scaled text
+	no_scaled_text bool
 }
 
 func new_line_scanner(src *Source, generation uint64) (*line_scanner, error) {
@@ -340,6 +349,9 @@ func (self *line_scanner) incomplete_from(check_multiline bool) int {
 	if !check_multiline {
 		return cursor - unsafe_lines
 	}
+	if self.no_scaled_text {
+		return cursor
+	}
 	limit := min(w.num_rows(), cursor+unsafe_lines)
 	for row := max(w.first_row(), cursor-unsafe_lines); row < limit; row++ {
 		if has_multiline_cells(w.row_line(row).Cells) {
@@ -354,14 +366,16 @@ func (self *line_scanner) incomplete_from(check_multiline bool) int {
 // rows are complete once the input ended, see incomplete_from() otherwise.
 func (self *line_scanner) collect(ended, check_multiline bool, found func(line int, text []byte) bool) {
 	w := self.w
-	complete := w.num_rows()
+	complete := math.MaxInt
 	if !ended {
 		complete = self.incomplete_from(check_multiline)
 	}
 	for self.line <= w.last_line() {
-		first, limit, line_ended := w.line_start(self.line), w.num_rows(), ended
+		first, limit, line_ended := w.line_start(self.line), 0, ended
 		if self.line < w.last_line() {
 			limit, line_ended = w.line_start(self.line+1), true
+		} else {
+			limit = w.num_rows()
 		}
 		// rows that are not in the history any more are lost, which cannot
 		// happen as the rows are added after every parse step
@@ -394,6 +408,19 @@ func (self *Search) restart(generation uint64) (restarted bool) {
 	restarted = self.generation != 0
 	self.generation, self.matches, self.truncated, self.done, self.searched = generation, nil, false, false, 0
 	return
+}
+
+// Go on with the search in the generation of the input, keeping the matches
+// in the lines before line, which are those of the generation searched, see
+// Source.Unchanged(). Returns whether matches were dropped, and the number kept.
+func (self *Search) resume(generation uint64, line int) (dropped bool, kept int) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	n := sort_index(self.matches, func(m Match) bool { return m.Line >= line })
+	dropped = n < len(self.matches)
+	self.generation, self.matches = generation, self.matches[:n]
+	self.searched, self.truncated, self.done = min(self.searched, line), false, false
+	return dropped, n
 }
 
 // Keep the matches found, and the number of lines from the first that were
@@ -433,9 +460,12 @@ func (self *Search) run(input_done func() bool, changed func()) {
 	// whether the lines are the last ones, once the input ended
 	last := false
 	add_matches := func(line int, text []byte) bool {
+		if last && line == sc.w.last_line() && len(text) == 0 {
+			// not a line, there is nothing after the last newline
+			return !too_many()
+		}
 		if self.Invert {
-			// not a line, if there is nothing after the last newline
-			if !self.re.Match(text) && !(last && line == sc.w.last_line() && len(text) == 0) {
+			if !self.re.Match(text) {
 				found = append(found, Match{line, 0, 0})
 			}
 			return !too_many()
@@ -455,16 +485,40 @@ func (self *Search) run(input_done func() bool, changed func()) {
 		generation, _, num_lines := self.src.State()
 		if sc == nil || generation != sc.w.generation {
 			var err error
-			if sc, err = new_line_scanner(self.src, generation); err != nil {
+			lines, unchanged := 0, false
+			if sc != nil {
+				lines, unchanged = self.src.Unchanged(sc.w.generation)
+			}
+			if unchanged {
+				// only the lines from the checkpoint before the first that
+				// changed are searched again, as when the tail of live input
+				// is replaced, see Source.Truncate()
+				var cp checkpoint
+				if _, cp, unchanged = self.src.CheckpointForLine(generation, lines); unchanged {
+					if sc, err = new_line_scanner_at(self.src, generation, cp.line); err == nil {
+						found = found[:0]
+						var dropped bool
+						if dropped, kept = self.resume(generation, cp.line); dropped {
+							changed()
+						}
+					}
+				}
+			}
+			if !unchanged {
+				sc, err = new_line_scanner(self.src, generation)
+				if err == nil {
+					found, kept = found[:0], 0
+					if self.restart(generation) {
+						changed()
+					}
+				}
+			}
+			if err != nil {
 				self.lock.Lock()
 				self.err, self.done = fmt.Errorf("Searching failed: %w", err), true
 				self.lock.Unlock()
 				changed()
 				return
-			}
-			found, kept = found[:0], 0
-			if self.restart(generation) {
-				changed()
 			}
 		}
 		parsed := false
@@ -498,35 +552,82 @@ func (self *Search) run(input_done func() bool, changed func()) {
 	}
 }
 
-// Search all of the input, if it has ended and has only printable ASCII chars
-// and newlines, so that the text of each line is its bytes, without laying
-// it out, which takes most of the time of a search. Returns false if the
-// input is not such, or changed, for run() to search it as other input. So
-// input that is still being read, that has tabs, carriage returns, escape
-// codes or chars that are not ASCII anywhere in it, is not searched here.
+// Whether a line of the input has backspaces that can change the rows above
+// it, see can_move_to_row_above(). True also if the input changed.
+func (self *Search) has_backspace_to_row_above(generation uint64, size int64) bool {
+	var partial []byte // the start of a line, which continues in the next chunk
+	for offset := int64(0); offset < size && !self.cancelled.Load(); {
+		data := self.src.DataAt(generation, offset, chunk_size)
+		if data == nil {
+			return true
+		}
+		data = data[:min(int64(len(data)), size-offset)]
+		offset += int64(len(data))
+		for len(data) > 0 {
+			if len(partial) == 0 {
+				// skip to the line of the next backspace, or else to the last line
+				end := bytes.IndexByte(data, '\b')
+				if end < 0 {
+					end = len(data)
+				}
+				data = data[bytes.LastIndexByte(data[:end], '\n')+1:]
+			}
+			idx := bytes.IndexByte(data, '\n')
+			if idx < 0 {
+				partial = append(partial, data...)
+				break
+			}
+			line := data[:idx]
+			if len(partial) > 0 {
+				partial = append(partial, line...)
+				line, partial = partial, partial[:0]
+			}
+			if can_move_to_row_above(line) {
+				return true
+			}
+			data = data[idx+1:]
+		}
+	}
+	return can_move_to_row_above(partial)
+}
+
+// Search all of the input, if it has ended, laying out only the lines for which
+// unstyled_text() fails, which is a lot faster. Returns false if the input changed, or if
+// the text of a line can depend on other lines, because of scaled text or backspaces.
 func (self *Search) run_plain(changed func()) bool {
 	generation, size, num_lines := self.src.State()
-	if !self.src.IsPlain(generation) {
+	// checked before any matches are kept, as run() would start over
+	if self.src.HasScaledText(generation) || self.has_backspace_to_row_above(generation, size) {
 		return false
 	}
+	sc, err := new_line_scanner(self.src, generation)
+	if err != nil {
+		return false
+	}
+	sc.no_scaled_text = true
 	self.restart(generation)
 	var found []Match
 	var partial []byte // the start of a line, which continues in the next chunk
+	var buf []byte
 	line, kept, done := 0, 0, false
 	// A literal ASCII query is found as text, which is faster than with the
 	// regexp. A query with no upper case letters, which is not case
 	// sensitive, is found in lower case, in the lower case text of the
-	// lines. That gives the same matches as the regexp as the query and the
-	// input are ASCII.
-	literal := !self.Regex && is_ascii(self.Query)
+	// lines. That gives the same matches as the regexp if the query and the
+	// line are ASCII.
+	literal := !self.Regex && !self.Invert && is_ascii(self.Query)
 	fold := literal && !self.CaseSensitive && !has_upper_case_text(self.Query, false)
 	query, lower := []byte(self.Query), []byte(nil)
 	if fold {
 		ascii_to_lower(query)
 	}
-	search := func(text []byte) {
+	search := func(text []byte, ascii bool) {
 		switch {
-		case !literal:
+		case self.Invert:
+			if !self.re.Match(text) {
+				found = append(found, Match{line, 0, 0})
+			}
+		case !literal || fold && !ascii:
 			most := -1
 			if !self.Regex {
 				// see run()
@@ -543,6 +644,60 @@ func (self *Search) run_plain(changed func()) bool {
 		}
 		line++
 	}
+	at_end := false
+	search_laid_out := func(l int, text []byte) bool {
+		// there is no line after the last newline
+		if !at_end || l < sc.w.last_line() || len(text) > 0 {
+			search(text, false)
+		}
+		return true
+	}
+	// whether the last line laid out has not ended, as its newline was in an escape code
+	unfinished := false
+	// the number of bytes laid out whose lines were not searched yet
+	uncollected := 0
+	collect := func() {
+		if uncollected > 0 {
+			sc.collect(false, !unfinished, search_laid_out)
+			uncollected = 0
+		}
+	}
+	search_data := func(data []byte) bool {
+		line_data, has_newline := bytes.CutSuffix(data, []byte{'\n'})
+		if !unfinished {
+			var text []byte
+			var ascii, ok bool
+			if text, buf, ascii, ok = unstyled_text(line_data, buf); ok {
+				collect()
+				if has_newline || len(text) > 0 {
+					search(text, ascii)
+				}
+				return true
+			}
+		}
+		// the line can be part of an earlier one, whose backspaces were not
+		// checked together with its
+		if unfinished && bytes.IndexByte(data, '\b') > -1 {
+			return false
+		}
+		last_line := sc.w.last_line()
+		// a line can be very long
+		for len(data) > 0 {
+			if self.cancelled.Load() {
+				return false
+			}
+			n := min(len(data), parse_step)
+			sc.w.h.parser.Parse(data[:n])
+			if uncollected += n; uncollected >= parse_step {
+				sc.collect(false, false, search_laid_out)
+			}
+			data = data[n:]
+		}
+		if unfinished = sc.w.last_line() == last_line; uncollected >= parse_step {
+			collect()
+		}
+		return true
+	}
 	for offset := int64(0); offset < size; {
 		if self.cancelled.Load() {
 			return true
@@ -551,30 +706,48 @@ func (self *Search) run_plain(changed func()) bool {
 		if data == nil {
 			return false
 		}
+		data = data[:min(int64(len(data)), size-offset)]
 		offset += int64(len(data))
 		for len(data) > 0 && kept+len(found) <= self.limit {
+			// most lines are plain text, whose end is found while checking that they are
+			if len(partial) == 0 && !unfinished {
+				if n := printable_ascii_prefix(data); n < len(data) && data[n] == '\n' {
+					collect()
+					search(data[:n], true)
+					data = data[n+1:]
+					continue
+				}
+			}
 			idx := bytes.IndexByte(data, '\n')
 			if idx < 0 {
 				partial = append(partial, data...)
 				break
 			}
+			line_data := data[:idx+1]
 			if len(partial) > 0 {
-				partial = append(partial, data[:idx]...)
-				search(partial)
-				partial = partial[:0]
-			} else {
-				search(data[:idx])
+				partial = append(partial, line_data...)
+				line_data, partial = partial, partial[:0]
+			}
+			if !search_data(line_data) {
+				// there is nothing left to do for a cancelled search
+				return self.cancelled.Load()
 			}
 			data = data[idx+1:]
 		}
+		collect()
 		if kept, done = self.keep(found, min(line, num_lines), false, changed); done {
 			return true
 		}
 		found = found[:0]
 	}
-	if len(partial) > 0 {
-		// the last line, which has no newline after it
-		search(partial)
+	// the last line, which has no newline after it
+	if len(partial) > 0 && !search_data(partial) {
+		return self.cancelled.Load()
+	}
+	collect()
+	if unfinished {
+		at_end = true
+		sc.collect(true, false, search_laid_out)
 	}
 	self.keep(found, min(line, num_lines), true, changed)
 	return true

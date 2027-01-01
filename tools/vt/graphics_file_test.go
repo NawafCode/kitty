@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kovidgoyal/kitty/tools/utils/images"
+	"golang.org/x/sys/unix"
+
 	"github.com/kovidgoyal/go-shm/v3"
 )
 
@@ -108,12 +111,20 @@ func TestLoadImagesFromFiles(t *testing.T) {
 		t.Fatal("a file that is not temporary was removed")
 	}
 	// temporary files are removed if they have the right name, and they can be compressed
-	for name, removed := range map[string]bool{"tty-graphics-protocol-x": true, "other": false} {
-		path = write_file(t, dir, name, compress(t, data))
-		st.load('t', path, func(g *GraphicsCommand) { g.Compressed = 'z' })
-		st.expect_image(data)
-		if file_exists(path) == removed {
-			t.Fatalf("The temporary file %s was removed: %v", name, !file_exists(path))
+	path = write_file(t, dir, "tty-graphics-protocol-x", compress(t, data))
+	st.load('t', path, func(g *GraphicsCommand) { g.Compressed = 'z' })
+	st.expect_image(data)
+	if file_exists(path) {
+		t.Fatal("the temporary file was not removed")
+	}
+	// other files are not read as temporary files, not even via a link in a temporary directory
+	link := filepath.Join(dir, "tty-graphics-protocol-link")
+	if err := os.Symlink("/etc/hosts", link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{write_file(t, dir, "other", data), link} {
+		if r := st.load('t', path, nil); r != generic_file_error || !file_exists(path) {
+			t.Fatalf("The file %s was read as a temporary file: %q", path, r)
 		}
 	}
 	// a window of the file at an offset that is not aligned
@@ -160,6 +171,17 @@ func TestFailingToLoadImagesFromFiles(t *testing.T) {
 		}
 		if r := st.load('f', tc.path, tc.modify); r != want {
 			t.Errorf("%s: got the response %q", name, r)
+		}
+	}
+	// errors from decoding would also tell the program about the contents of the file
+	not_compressed := write_file(t, dir, "not-compressed", data)
+	for name, modify := range map[string]func(*GraphicsCommand){
+		"zlib": func(g *GraphicsCommand) { g.Compressed = 'z' },
+		"zstd": func(g *GraphicsCommand) { g.Compressed = 's' },
+		"png":  func(g *GraphicsCommand) { g.Format = 100 },
+	} {
+		if r := st.load('f', not_compressed, modify); r != generic_file_error {
+			t.Errorf("decoding %s: got the response %q", name, r)
 		}
 	}
 	// the descriptors of the files that are not read are closed
@@ -390,6 +412,18 @@ func TestImageFilePolicy(t *testing.T) {
 	if r := st.load('s', name, nil); r != ok_response {
 		t.Fatalf("got the response %q", r)
 	}
+	// it is unlinked by the policy if that wants to
+	var unlinked []string
+	st.s.ImageFilePolicy.UnlinkSharedMemory = func(name string) { unlinked = append(unlinked, name) }
+	name = create_shm(t, data)
+	for range 2 {
+		if r := st.load('s', name, nil); r != ok_response {
+			t.Fatalf("got the response %q", r)
+		}
+	}
+	if len(unlinked) != 2 || unlinked[0] != name || unlinked[1] != name {
+		t.Fatalf("The shared memory objects that were unlinked by the policy: %v", unlinked)
+	}
 }
 
 func TestPathInTempDir(t *testing.T) {
@@ -403,4 +437,109 @@ func TestPathInTempDir(t *testing.T) {
 	if home, err := os.UserHomeDir(); err == nil && !strings.HasPrefix(home, os.TempDir()) && is_path_in_temp_dir(filepath.Join(home, "x")) {
 		t.Fatal("a path in the home directory is in a temporary directory")
 	}
+}
+
+func TestOpenTempImageFile(t *testing.T) {
+	// the temporary files of the kittens must be readable on every platform
+	tf, err := images.CreateTempInRAM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tf.Name())
+	_ = tf.Close()
+	f, err := open_temp_image_file(tf.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	// no symlinks are followed below the temporary directory, as the path can change after it is resolved
+	dir := t.TempDir()
+	if err = os.Symlink("/etc", filepath.Join(dir, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	for _, relpath := range []string{"dir", "dir/hosts"} {
+		if f, err := open_beneath(dir, relpath); err == nil {
+			_ = f.Close()
+			t.Fatalf("A symlink was followed: %s", relpath)
+		}
+	}
+	// nor when removing files, which is done in their parent directory
+	if fd, _, err := open_parent_beneath(dir, "dir/hosts"); err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("A symlink to a directory was followed")
+	}
+	// removing a link removes only the link
+	target := write_file(t, dir, "target", []byte("x"))
+	link := filepath.Join(dir, "tty-graphics-protocol-link")
+	if err = os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err = DeleteTempImageFile(link); err != nil || file_exists(link) || !file_exists(target) {
+		t.Fatalf("Failed to remove only the link: %v", err)
+	}
+}
+
+func TestReadImageData(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "image")
+	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var policy ImageFilePolicy
+	for _, x := range []struct {
+		path         string
+		offset, size uint32
+		max          uint64
+		want         string
+		ok           bool
+	}{
+		{path, 0, 0, 100, "0123456789", true},
+		{path, 0, 0, 4, "0123", true},
+		{path, 3, 2, 100, "34", true},
+		{path + "x", 0, 0, 100, "", false},
+		{filepath.Dir(path), 0, 0, 100, "", false},
+		{strings.Repeat("x", max_image_filename_size+1), 0, 0, 100, "", false},
+	} {
+		data, _, ok := policy.ReadImageData('f', x.path, x.offset, x.size, x.max)
+		if string(data) != x.want || ok != x.ok {
+			t.Fatalf("Unexpected result for %+v: %#v %v", x, string(data), ok)
+		}
+	}
+	// verified files, as read by domains for clients that cannot access them
+	for wrong, want := range map[string]string{"ok": "0123456789", "ctime": "", "system_id": ""} {
+		if data, _, _ := policy.ReadImageData('F', with_file_metadata(t, path, wrong), 0, 0, 100); string(data) != want {
+			t.Fatalf("Unexpected data with the metadata %s: %#v", wrong, string(data))
+		}
+	}
+	policy.OkToReadPath = func(string) bool { return false }
+	if _, _, ok := policy.ReadImageData('f', path, 0, 0, 100); ok {
+		t.Fatal("Read a file that is not allowed")
+	}
+}
+
+func TestImageFilePolicyReadData(t *testing.T) {
+	st := new_file_test_state(t)
+	data := test_image_data()
+	var deleted []string
+	var opened, ok bool
+	st.s.ImageFilePolicy = ImageFilePolicy{
+		ReadData: func(transmission_type byte, name string, offset, size uint32, max_to_read uint64) ([]byte, bool, bool) {
+			if transmission_type != 't' || name != "/tty-graphics-protocol" || offset != 0 || size != 0 || max_to_read != uint64(len(data)) {
+				t.Errorf("Unexpected arguments: %c %s %d %d %d", transmission_type, name, offset, size, max_to_read)
+			}
+			return bytes.Clone(data), opened, ok
+		},
+		DeleteTempFile: func(p string) { deleted = append(deleted, p) },
+	}
+	load := func(want string, num_deleted int) {
+		t.Helper()
+		if r := st.load('t', "/tty-graphics-protocol", nil); r != want || len(deleted) != num_deleted {
+			t.Fatalf("got the response %q, deleted: %v", r, deleted)
+		}
+	}
+	load(generic_file_error, 0)
+	opened = true
+	load(generic_file_error, 1)
+	ok = true
+	load(ok_response, 2)
+	st.expect_image(data)
 }

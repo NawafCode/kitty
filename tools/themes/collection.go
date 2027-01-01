@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/config"
@@ -594,38 +595,54 @@ func (self *Theme) Code() (string, error) {
 	return self.load_code()
 }
 
-func (self *Theme) SaveInDir(dirpath string) (err error) {
-	path := filepath.Join(dirpath, self.Name()+".conf")
-	code, err := self.Code()
-	if err != nil {
-		return err
+// Report a failure to save to path, without the names of the temporary files
+// used to write it atomically.
+func save_error(path string, err error) error {
+	var path_error *fs.PathError
+	var link_error *os.LinkError
+	if errors.As(err, &path_error) {
+		err = path_error.Err
+	} else if errors.As(err, &link_error) {
+		err = link_error.Err
 	}
-	return utils.AtomicUpdateFile(path, bytes.NewReader(utils.UnsafeStringToBytes(code)), 0o644)
+	return fmt.Errorf("Failed to save %s: %w", path, err)
+}
+
+func (self *Theme) SaveInDir(dirpath string) (err error) {
+	return self.SaveInFile(dirpath, self.Name()+".conf")
 }
 
 func (self *Theme) SaveInFile(config_dir, config_file_name string) (err error) {
-	_ = os.MkdirAll(config_dir, 0o755)
 	path := filepath.Join(config_dir, config_file_name)
 	code, err := self.Code()
 	if err != nil {
 		return err
 	}
-	return utils.AtomicUpdateFile(path, bytes.NewReader(utils.UnsafeStringToBytes(code)), 0o644)
+	if err = os.MkdirAll(config_dir, 0o755); err != nil {
+		return save_error(path, err)
+	}
+	if err = utils.AtomicUpdateFile(path, bytes.NewReader(utils.UnsafeStringToBytes(code)), 0o644); err != nil {
+		return save_error(path, err)
+	}
+	return nil
 }
 
 func (self *Theme) SaveInConf(config_dir, reload_in, config_file_name string) (err error) {
-	if err = self.SaveInFile(config_dir, `current-theme.conf`); err != nil {
-		return err
-	}
 	confpath := config_file_name
 	if !filepath.IsAbs(config_file_name) {
 		confpath = filepath.Join(config_dir, config_file_name)
+	}
+	// includes are resolved relative to the directory of the including file
+	theme_dir := filepath.Dir(confpath)
+	if err = self.SaveInFile(theme_dir, `current-theme.conf`); err != nil {
+		return err
 	}
 	patcher := config.Patcher{Write_backup: true}
 	if _, err = patcher.Patch(
 		confpath, "KITTY_THEME", fmt.Sprintf("# %s\ninclude current-theme.conf", self.metadata.Name),
 		utils.Keys(AllColorSettingNames)...); err != nil {
-		return
+		return fmt.Errorf("The theme was written to %s but including it failed. %w",
+			filepath.Join(theme_dir, `current-theme.conf`), save_error(confpath, err))
 	}
 	switch reload_in {
 	case "parent":
@@ -647,9 +664,10 @@ func (self *Theme) Settings() (map[string]string, error) {
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line != "" && line[0] != '#' {
-				key, val, found := strings.Cut(line, " ")
-				if found {
-					self.settings[key] = val
+				// the key and value can be separated by any whitespace, as
+				// in ConfigParser
+				if idx := strings.IndexAny(line, " \t"); idx > -1 {
+					self.settings[line[:idx]] = strings.TrimSpace(line[idx+1:])
 				}
 			}
 		}
@@ -964,7 +982,8 @@ func (self *Themes) ApplySearch(expression string, marks ...string) []string {
 		positions := m.Positions
 		for i := len(positions) - 1; i >= 0; i-- {
 			p := positions[i]
-			text = text[:p] + mark_before + text[p:p+1] + mark_after + text[p+1:]
+			_, n := utf8.DecodeRuneInString(text[p:])
+			text = text[:p] + mark_before + text[p:p+n] + mark_after + text[p+n:]
 		}
 		ans = append(ans, text)
 		self.index_map = append(self.index_map, m.Text)

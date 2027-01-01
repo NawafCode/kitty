@@ -125,6 +125,16 @@ gpu_surface_resize(gpu_surface_t surface, uint32_t width, uint32_t height) {
 }
 
 static inline bool
+gpu_surface_is_ready(gpu_surface_t surface, bool *skip_refresh) {
+    return !A.surface_is_ready || A.surface_is_ready(D, surface, skip_refresh);
+}
+
+static inline monotonic_t
+gpu_surface_gpu_time(gpu_surface_t surface) {
+    return A.surface_gpu_time ? s_double_to_monotonic_t(A.surface_gpu_time(D, surface)) : 0;
+}
+
+static inline bool
 gpu_surface_present(gpu_surface_t surface) {
     return A.surface_present(D, surface);
 }
@@ -363,6 +373,8 @@ typedef struct Viewport {
     unsigned left, top, width, height;
 } Viewport;
 
+// Clip everything that is drawn to the rectangle, until it is set to NULL. enable_scissor() clips further.
+void set_clip_rect(const Viewport *vp);
 void set_gpu_viewport(unsigned w, unsigned h);
 // Co-ordinates are relative to the top left corner of the render target, see gpu/api.h
 // Set the viewport, saving the current one, which is restored by restore_viewport()

@@ -56,7 +56,18 @@ some special variables, documented below:
     The full URL being opened
 
 ``FILE_PATH``
-    The path portion of the URL (unquoted)
+    The path portion of the URL (unquoted). Relative paths are prefixed with
+    :file:`./` so that programs cannot mistake them for options, commands or
+    URLs.
+
+``UNSAFE_FILE_PATH``
+    The path portion of the URL (unquoted), without any modification. URLs can
+    come from untrusted programs, so use this only when it is safe for it to be any
+    text at all. For example, :program:`nvim` will run a command if passed a path of
+    the form :code:`term://command`, even after :code:`--`. Useful for URLs whose
+    path is not a file, such as :code:`mailto:user@example.com`.
+
+    .. versionadded:: 1.0.0
 
 ``FILE``
     The file portion of the path of the URL (unquoted)
@@ -100,11 +111,12 @@ lines. The various available criteria are:
     absent, there is no constraint on protocol.
 
 ``url``
-    A regular expression that must match against the entire (unquoted) URL
+    A regular expression that must match against the entire (unquoted) URL. Matching
+    is case sensitive.
 
 ``fragment_matches``
     A regular expression that must match against the fragment (part after #) in
-    the URL
+    the URL. Matching is case sensitive.
 
 ``mime``
     A comma separated list of MIME types, for example: ``text/*, image/*,

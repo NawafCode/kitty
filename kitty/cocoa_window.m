@@ -338,7 +338,10 @@ GLOBAL_MENU_PENDING_ACTIONS(PENDING)
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         Screen *screen = active_screen();
         if (screen && screen->modes.mPASTE_EVENTS) return [pb types].count > 0;
-        if (![pb stringForType:NSPasteboardTypeString]) return NO;
+        // files are pasted as their paths
+        if (![pb stringForType:NSPasteboardTypeString] && ![pb canReadObjectForClasses:@[ [NSURL class] ]
+                                                                               options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}])
+            return NO;
     } else if (item.action == @selector(copy_or_noop:)) {
         if (![NSApp keyWindow]) return NO;
         Screen *screen = active_screen();
@@ -410,6 +413,7 @@ cocoa_set_global_shortcut(PyObject *self UNUSED, PyObject *args) {
     int cocoa_mods;
     get_cocoa_key_equivalent(key, mods, gs->key, 32, &cocoa_mods);
     gs->mods = cocoa_mods;
+    if (gs->key[0] && !(cocoa_mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) glfwCocoaSearchMenusForAllKeys();
     if (gs->key[0]) Py_RETURN_TRUE;
     Py_RETURN_FALSE;
 }

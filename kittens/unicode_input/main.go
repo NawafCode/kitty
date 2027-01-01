@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -71,7 +72,7 @@ func parse_favorites(raw string) (ans []rune) {
 		if idx > -1 {
 			line = line[:idx]
 		}
-		code_text, _, _ := strings.Cut(line, " ")
+		code_text := strings.Fields(line)[0]
 		code, err := strconv.ParseInt(code_text, 16, 32)
 		if err == nil && code <= utf8.MaxRune && codepoint_ok(rune(code)) {
 			ans = append(ans, rune(code))
@@ -96,7 +97,6 @@ func serialize_favorites(favs []rune) string {
 }
 
 var loaded_favorites []rune
-var favorites_loaded_from_user_config bool
 
 func favorites_path() string {
 	return filepath.Join(utils.ConfigDir(), "unicode-input-favorites.conf")
@@ -107,13 +107,33 @@ func load_favorites(refresh bool) []rune {
 		raw, err := os.ReadFile(favorites_path())
 		if err == nil {
 			loaded_favorites = parse_favorites(utils.UnsafeBytesToString(raw))
-			favorites_loaded_from_user_config = true
 		} else {
 			loaded_favorites = DEFAULT_SET
-			favorites_loaded_from_user_config = false
 		}
 	}
 	return loaded_favorites
+}
+
+// Create the favorites file for the user to edit, without overwriting anything
+// they have written in it, even lines that could not be parsed.
+func ensure_favorites_file(path string) error {
+	raw, err := os.ReadFile(path)
+	var favs []rune
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		favs = DEFAULT_SET
+	case err != nil:
+		return fmt.Errorf("Failed to read favorites file %s with error: %w", path, err)
+	case len(bytes.TrimSpace(raw)) > 0:
+		return nil
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("Failed to create config directory to store favorites in: %w", err)
+	}
+	if err = utils.AtomicUpdateFile(path, strings.NewReader(serialize_favorites(favs)), 0o600); err != nil {
+		return fmt.Errorf("Failed to write to favorites file %s with error: %w", path, err)
+	}
+	return nil
 }
 
 type CachedData struct {
@@ -339,19 +359,29 @@ func (self *handler) draw_screen() {
 	default:
 		writeln("Enter the index for the character you want from the list below")
 	}
-	self.rl.RedrawNonAtomic()
+	cursor_line, num_lines := self.rl.DrawAtCursor()
 	self.lp.AllowLineWrapping(false)
 	self.lp.SaveCursorPosition()
 	defer self.lp.RestoreCursorPosition()
-	writeln()
-	writeln(self.choice_line)
+	// Everything else goes below the last line of the typed text, as far as it
+	// fits on the screen, as writing any more would scroll the screen
+	self.lp.MoveCursorVertically(num_lines - 1 - cursor_line)
+	y += num_lines - 1 // the line the cursor is now on
 	sz, _ := self.lp.ScreenSize()
+	height := int(sz.HeightCells)
+	write_below := func(text string) {
+		if y+1 < height {
+			self.lp.QueueWriteString("\r\n" + text)
+			y++
+		}
+	}
+	write_below(self.choice_line)
 
 	write_help := func(x string) {
 		lines := style.WrapTextAsLines(x, int(sz.WidthCells)-1, style.WrapOptions{})
 		for _, line := range lines {
 			if line != "" {
-				writeln(self.dim_formatter(line))
+				write_below(self.dim_formatter(line))
 			}
 		}
 	}
@@ -364,15 +394,17 @@ func (self *handler) draw_screen() {
 	case FAVORITES:
 		write_help("Press F12 to edit the list of favorites")
 	}
-	q := self.table.layout(int(sz.HeightCells)-y, int(sz.WidthCells))
-	if q != "" {
-		self.lp.QueueWriteString(q)
+	// the table is laid out even when there is no room for it, as moving the
+	// current character needs the number of columns
+	rows := height - y - 1
+	if q := self.table.layout(rows, int(sz.WidthCells)); q != "" && rows > 0 {
+		self.lp.QueueWriteString("\r\n" + q)
 	}
 }
 
 func (self *handler) on_text(text string, from_key_event, in_bracketed_paste bool) error {
 	err := self.rl.OnText(text, from_key_event, in_bracketed_paste)
-	if err != nil {
+	if err != nil || in_bracketed_paste { // the text is added only at the end of the paste
 		return err
 	}
 	self.refresh()
@@ -438,20 +470,10 @@ func (self *handler) handle_favorites_key_event(event *loop.KeyEvent) {
 			return
 		}
 		fp := favorites_path()
-		if len(load_favorites(false)) == 0 || !favorites_loaded_from_user_config {
-			raw := serialize_favorites(load_favorites(false))
-			err = os.MkdirAll(filepath.Dir(fp), 0o755)
-			if err != nil {
-				self.err = fmt.Errorf("Failed to create config directory to store favorites in: %w", err)
-				self.lp.Quit(1)
-				return
-			}
-			err = utils.AtomicUpdateFile(fp, bytes.NewReader(utils.UnsafeStringToBytes(raw)), 0o600)
-			if err != nil {
-				self.err = fmt.Errorf("Failed to write to favorites file %s with error: %w", fp, err)
-				self.lp.Quit(1)
-				return
-			}
+		if err = ensure_favorites_file(fp); err != nil {
+			self.err = err
+			self.lp.Quit(1)
+			return
 		}
 		err = self.lp.SuspendAndRun(func() error {
 			cmd := exec.Command(exe, "edit-in-kitty", "--type=overlay", fp)

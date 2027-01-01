@@ -423,20 +423,11 @@ func (self *Loop) on_SIGPIPE() error {
 }
 
 func (self *Loop) on_SIGWINCH() error {
-	self.update_screen_size()
-	if self.seen_inband_resize {
-		return nil
+	old_size := self.screen_size
+	if err := self.update_screen_size(); err != nil || self.seen_inband_resize || self.OnResize == nil {
+		return err
 	}
-	self.screen_size.updated = false
-	if self.OnResize != nil {
-		old_size := self.screen_size
-		err := self.update_screen_size()
-		if err != nil {
-			return err
-		}
-		return self.OnResize(old_size, self.screen_size)
-	}
-	return nil
+	return self.OnResize(old_size, self.screen_size)
 }
 
 func (self *Loop) on_SIGTERM() error {
@@ -474,7 +465,7 @@ func (self *Loop) run() (err error) {
 	// queueing and startup of writer thread and also as a performance
 	// optimization to avoid copying unnecessarily to pending_writes
 	self.tty_write_channel = make(chan write_msg, 512)
-	self.write_msg_id_counter = 0
+	self.write_msg_id_counter, self.written_msg_id = 0, 0
 	write_done_channel := make(chan IdType)
 	self.wakeup_channel = make(chan byte, 256)
 	self.panic_channel = make(chan error)
@@ -599,6 +590,11 @@ func (self *Loop) run() (err error) {
 	}
 
 	self.on_SIGTSTP = func() error {
+		if self.OnSIGTSTP != nil {
+			if handled, err := self.OnSIGTSTP(); handled {
+				return err
+			}
+		}
 		ps := self.ClearPointerShapes()
 		write_id := self.QueueWriteString(self.terminal_options.ResetStateEscapeCodes())
 		needs_reset_escape_codes = false
@@ -658,11 +654,8 @@ func (self *Loop) run() (err error) {
 			}
 		case msg_id := <-write_done_channel:
 			self.flush_pending_writes(self.tty_write_channel)
-			if self.OnWriteComplete != nil {
-				err = self.OnWriteComplete(msg_id, msg_id < self.write_msg_id_counter)
-				if err != nil {
-					return err
-				}
+			if err = self.on_write_complete(msg_id); err != nil {
+				return err
 			}
 		case rwerr := <-err_channel:
 			return fmt.Errorf("Failed doing I/O with terminal: %w", rwerr)

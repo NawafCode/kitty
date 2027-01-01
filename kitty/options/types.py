@@ -6,6 +6,8 @@ import collections.abc  # noqa: F401, RUF100
 from array import array
 from kitty.constants import is_macos
 import kitty.constants
+from kitty.domains_conf import DomainsConf
+import kitty.domains_conf
 from kitty.fast_data_types import Color, SingleKey
 import kitty.fast_data_types
 from kitty.fonts import FontSpec
@@ -24,6 +26,7 @@ choices_for_allow_remote_control = typing.Literal['password', 'socket-only', 'so
 choices_for_background_image_layout = typing.Literal['mirror-tiled', 'scaled', 'tiled', 'clamped', 'centered', 'cscaled']
 choices_for_default_pointer_shape = typing.Literal['arrow', 'beam', 'text', 'pointer', 'hand', 'help', 'wait', 'progress', 'crosshair', 'cell', 'vertical-text', 'move', 'e-resize', 'ne-resize', 'nw-resize', 'n-resize', 'se-resize', 'sw-resize', 's-resize', 'w-resize', 'ew-resize', 'ns-resize', 'nesw-resize', 'nwse-resize', 'zoom-in', 'zoom-out', 'alias', 'copy', 'not-allowed', 'no-drop', 'grab', 'grabbing']
 choices_for_focus_follows_mouse = typing.Literal['no', 'n', 'false', 'y', 'yes', 'true', 'drop']
+choices_for_harden_graphics_protocol = typing.Literal['no', 'n', 'false', 'yes', 'y', 'true', 'warn-and-allow', 'warn-and-block']
 choices_for_hyperlink_target_position = typing.Literal['top', 'bottom', 'below', 'tooltip']
 choices_for_linux_display_server = typing.Literal['auto', 'wayland', 'x11']
 choices_for_macos_colorspace = typing.Literal['srgb', 'default', 'displayp3']
@@ -378,6 +381,7 @@ option_names = (
     'foreground',
     'forward_stdio',
     'gpu_driver',
+    'harden_graphics_protocol',
     'hide_window_decorations',
     'hyperlink_target_position',
     'ime_preedit_style',
@@ -422,7 +426,9 @@ option_names = (
     'momentum_scroll',
     'mouse_hide_wait',
     'mouse_map',
+    'multi_key_hint_delay',
     'narrow_symbols',
+    'new_windows_inherit',
     'notify_on_cmd_finish',
     'open_url_with',
     'padding_fill_strategy',
@@ -605,6 +611,7 @@ class Options:
     foreground: Color = Color(221, 221, 221)
     forward_stdio: bool = False
     gpu_driver: tuple[str, ...] = ('metal', 'vulkan', 'opengl', 'software')
+    harden_graphics_protocol: choices_for_harden_graphics_protocol = 'no'
     hide_window_decorations: int = 0
     hyperlink_target_position: choices_for_hyperlink_target_position = 'top'
     ime_preedit_style: ImePreeditStyle = ImePreeditStyle(bold=False, dim=False, italic=True, reverse=False, strikethrough=False, underline=5, underline_color=None)
@@ -644,6 +651,8 @@ class Options:
     mark3_foreground: Color = Color(0, 0, 0)
     momentum_scroll: float = 0.96
     mouse_hide_wait: MouseHideWait = MouseHideWait(hide_wait=0.0, show_wait=0.0, show_threshold=40, scroll_show=True) if is_macos else MouseHideWait(hide_wait=3.0, show_wait=0.0, show_threshold=40, scroll_show=True)
+    multi_key_hint_delay: int = -1
+    new_windows_inherit: frozenset[str] = frozenset({})
     notify_on_cmd_finish: NotifyOnCmdFinish = NotifyOnCmdFinish(when='never', duration=5.0, action='notify', cmdline=(), clear_on=('focus', 'next'))
     open_url_with: list[str] = ['default']
     padding_fill_strategy: choices_for_padding_fill_strategy = 'background'
@@ -806,6 +815,7 @@ class Options:
     config_paths: tuple[str, ...] = ()
     all_config_paths: tuple[str, ...] = ()
     config_overrides: tuple[str, ...] = ()
+    domains_conf: DomainsConf = DomainsConf()
 
     def __init__(self, options_dict: dict[str, typing.Any] | None = None) -> None:
         self.color_table = array(self.color_table.typecode, self.color_table)
@@ -1106,7 +1116,6 @@ if is_macos:
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=12, key=108), definition='clear_terminal to_cursor_scroll active'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=12, key=44), definition='load_config_file'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=10, key=44), definition='debug_config'))
-    defaults.map.append(KeyDefinition(trigger=SingleKey(mods=9, key=47), definition='open_url https://sw.kovidgoyal.net/kitty/'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=104), definition='hide_macos_app'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=10, key=104), definition='hide_macos_other_apps'))
     defaults.map.append(KeyDefinition(trigger=SingleKey(mods=8, key=109), definition='minimize_macos_window'))

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/utils"
 )
@@ -24,9 +25,8 @@ type GitPattern struct {
 }
 
 type Gitignore struct {
-	patterns                   []GitPattern
-	index_of_last_negated_rule int
-	line_number_offset         int
+	patterns           []GitPattern
+	line_number_offset int
 }
 
 func (g Gitignore) Len() int { return len(g.patterns) }
@@ -35,35 +35,19 @@ func (g Gitignore) IsIgnored(relpath string, ftype os.FileMode) (is_ignored bool
 	if os.PathSeparator != '/' {
 		relpath = strings.ReplaceAll(relpath, string(os.PathSeparator), "/")
 	}
-	linenum_of_matching_rule = -1
-	for i, pat := range g.patterns {
-		if is_ignored {
-			if i > g.index_of_last_negated_rule {
-				break
-			}
-			if pat.negated && pat.Match(relpath, ftype) {
-				is_ignored = false
-				linenum_of_matching_rule = pat.line_number
-				pattern = pat.pattern
-			}
-		} else {
-			if !pat.negated && pat.Match(relpath, ftype) {
-				is_ignored = true
-				linenum_of_matching_rule = pat.line_number
-				pattern = pat.pattern
-			}
+	// the last matching rule wins
+	for _, pat := range slices.Backward(g.patterns) {
+		if pat.Match(relpath, ftype) {
+			return !pat.negated, pat.line_number, pat.pattern
 		}
 	}
-	return
+	return false, -1, ""
 }
 
 func (g *Gitignore) load_line(line string, line_number int) {
 	if p, skipped_line := CompileGitIgnoreLine(line); !skipped_line {
 		p.line_number = g.line_number_offset + line_number
 		g.patterns = append(g.patterns, p)
-		if p.negated {
-			g.index_of_last_negated_rule = len(g.patterns) - 1
-		}
 	}
 }
 
@@ -113,25 +97,15 @@ func (p GitPattern) Match(path string, ftype fs.FileMode) bool {
 	return p.matcher(path)
 }
 
+// Patterns match only the path itself, not the contents of a directory that
+// they name, callers check the parent directories themselves
 func anchored_single_match(path string, pattern string) bool {
-	name, _, _ := strings.Cut(path, "/")
-	matches, err := filepath.Match(pattern, name)
+	matches, err := filepath.Match(pattern, path)
 	return err == nil && matches
 }
 
-func unanchored_single_match(path string, pattern string) bool {
-	for path != "" {
-		var name string
-		name, path, _ = strings.Cut(path, "/")
-		matches, err := filepath.Match(pattern, name)
-		if err != nil {
-			return false
-		}
-		if matches {
-			return true
-		}
-	}
-	return false
+func basename_match(path string, pattern string) bool {
+	return anchored_single_match(path[strings.LastIndexByte(path, '/')+1:], pattern)
 }
 
 func anchored_simple_match(path string, parts []string) bool {
@@ -146,40 +120,116 @@ func anchored_simple_match(path string, parts []string) bool {
 }
 
 func anchored_full_match(path string, parts []string) bool {
-	pos, last := 0, len(parts)-1
-	for pos <= last && path != "" {
+	for ; len(parts) > 0 && parts[0] != "**"; parts = parts[1:] {
+		if path == "" {
+			return false
+		}
 		var name string
 		name, path, _ = strings.Cut(path, "/")
-		switch parts[pos] {
-		case "**":
-			for pos+1 < len(parts) && parts[pos+1] == "**" {
-				pos++
-			}
-			if pos == last {
-				return true
-			}
-			pos++
-			for {
-				matches, err := filepath.Match(parts[pos], name)
-				if err != nil {
-					return false
-				}
-				if matches {
-					return anchored_full_match(path, parts[pos+1:])
-				}
-				if path == "" {
-					return false
-				}
-				name, path, _ = strings.Cut(path, "/")
-			}
-		default:
-			if matches, err := filepath.Match(parts[pos], name); err != nil || !matches {
-				return false
-			}
-			pos++
+		if matches, err := filepath.Match(parts[0], name); err != nil || !matches {
+			return false
 		}
 	}
-	return path == "" && pos > last
+	if len(parts) == 0 {
+		return path == ""
+	}
+	for len(parts) > 0 && parts[0] == "**" {
+		parts = parts[1:]
+	}
+	if len(parts) == 0 {
+		return path != ""
+	}
+	// ** can match any number of directories, so try what follows it at every level
+	for path != "" {
+		if anchored_full_match(path, parts) {
+			return true
+		}
+		_, path, _ = strings.Cut(path, "/")
+	}
+	return false
+}
+
+// The POSIX character classes, in the syntax used by filepath.Match(). Like
+// git, only ASCII characters are matched.
+var posix_character_classes = map[string]string{
+	"alnum":  `0-9A-Za-z`,
+	"alpha":  `A-Za-z`,
+	"blank":  " \t",
+	"cntrl":  "\x00-\x1f\x7f",
+	"digit":  `0-9`,
+	"graph":  `!-~`,
+	"lower":  `a-z`,
+	"print":  ` -~`,
+	"punct":  "!-/:-@[-`{-~",
+	"space":  " \t\n\r",
+	"upper":  `A-Z`,
+	"xdigit": `0-9A-Fa-f`,
+}
+
+// Convert the character classes in a gitignore glob to the syntax used by
+// filepath.Match(), which negates them only with ^, not !, needs a leading ]
+// and any - that is not part of a range to be escaped and does not support
+// POSIX classes such as [:alpha:].
+func convert_character_classes(glob string) string {
+	if !strings.Contains(glob, "[") {
+		return glob
+	}
+	ans := strings.Builder{}
+	in_class, can_start_range := false, false
+	for i := 0; i < len(glob); i++ {
+		ch := glob[i]
+		is_range := in_class && ch == '-' && can_start_range && i+1 < len(glob) && glob[i+1] != ']'
+		can_start_range = in_class
+		switch {
+		case ch == '\\' && i+1 < len(glob):
+			i++
+			ans.WriteByte(ch)
+			ans.WriteByte(glob[i])
+		case ch == '[' && !in_class:
+			in_class = true
+			ans.WriteByte(ch)
+			if i+1 < len(glob) && (glob[i+1] == '!' || glob[i+1] == '^') {
+				i++
+				ans.WriteByte('^')
+			}
+			if i+1 < len(glob) && glob[i+1] == ']' {
+				i++
+				ans.WriteString(`\]`)
+				can_start_range = true
+			}
+		case ch == ']':
+			in_class = false
+			ans.WriteByte(ch)
+		case is_range:
+			i++
+			if glob[i] == '\\' && i+1 < len(glob) {
+				i++
+			}
+			_, sz := utf8.DecodeRuneInString(glob[i:])
+			ans.WriteString(`-\` + glob[i:i+sz])
+			i += sz - 1
+			can_start_range = false
+		case ch == '-' && in_class:
+			ans.WriteString(`\-`)
+		case ch == '[' && strings.HasPrefix(glob[i+1:], ":"):
+			name, _, _ := strings.Cut(glob[i+2:], "]")
+			name, is_posix_class := strings.CutSuffix(name, ":")
+			if !is_posix_class {
+				ans.WriteByte(ch)
+				continue
+			}
+			chars, found := posix_character_classes[name]
+			if !found {
+				return "[" // git never matches patterns with unknown classes
+			}
+			ans.WriteString(chars)
+			i += len("[:") + len(name) + len(":]") - 1
+			can_start_range = false
+		default:
+			ans.WriteByte(ch)
+		}
+	}
+	return ans.String()
 }
 
 // Parse a line from a .gitignore file, see man gitignore for the syntax
@@ -239,15 +289,18 @@ func CompileGitIgnoreLine(line string) (ans GitPattern, skipped_line bool) {
 		skipped_line = true
 		return
 	}
+	for i, part := range ans.parts {
+		ans.parts[i] = convert_character_classes(part)
+	}
 	if len(ans.parts) == 1 {
 		pattern := ans.parts[0]
 		if pattern == "**" {
 			ans.matcher = func(string) bool { return true }
 		} else {
 			if starts_with_slash {
-				ans.matcher = func(path string) bool { return anchored_single_match(path, pattern) }
+				ans.matcher = func(path string) bool { return anchored_simple_match(path, []string{pattern}) }
 			} else {
-				ans.matcher = func(path string) bool { return unanchored_single_match(path, pattern) }
+				ans.matcher = func(path string) bool { return basename_match(path, pattern) }
 			}
 		}
 	} else {
@@ -255,58 +308,6 @@ func CompileGitIgnoreLine(line string) (ans GitPattern, skipped_line bool) {
 			ans.matcher = func(path string) bool { return anchored_full_match(path, ans.parts) }
 		} else {
 			ans.matcher = func(path string) bool { return anchored_simple_match(path, ans.parts) }
-		}
-	}
-	return
-}
-
-func get_global_gitconfig_excludesfile() (ans string) {
-	return _get_global_gitconfig_excludesfile(utils.Expanduser("~/.gitconfig"))
-}
-
-func _get_global_gitconfig_excludesfile(home_gitconfig string) (ans string) {
-	cfhome := os.Getenv("XDG_CONFIG_HOME")
-	if cfhome == "" {
-		cfhome = utils.Expanduser("~/.config")
-	}
-	for _, candidate := range []string{"/etc/gitconfig", filepath.Join(cfhome, "git", "config"), home_gitconfig} {
-		if data, err := os.ReadFile(candidate); err == nil {
-			s := utils.NewLineScanner(utils.UnsafeBytesToString(data))
-			in_core := false
-			for s.Scan() {
-				line := strings.TrimSpace(s.Text())
-				if in_core {
-					if strings.HasPrefix(line, "[") {
-						in_core = line == "[core]"
-						continue
-					}
-					if k, rest, found := strings.Cut(line, "="); found && strings.ToLower(strings.TrimSpace(k)) == `excludesfile` {
-						ans = strings.TrimSpace(rest)
-						ans = utils.Expanduser(ans)
-						if !filepath.IsAbs(ans) {
-							if a, err := filepath.Abs(ans); err != nil {
-								ans = a
-							}
-						}
-					}
-				} else if strings.ToLower(line) == "[core]" {
-					in_core = true
-				}
-			}
-		}
-	}
-	if ans == "" {
-		ans = filepath.Join(cfhome, "git", "ignore")
-	}
-	return
-}
-
-func get_global_gitignore() (ans IgnoreFile) {
-	excludesfile := get_global_gitconfig_excludesfile()
-	if data, err := os.ReadFile(excludesfile); err == nil {
-		q := NewGitignore()
-		if q.LoadString(utils.UnsafeBytesToString(data)) == nil {
-			ans = q
 		}
 	}
 	return

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,20 +68,53 @@ func quote_for_sh(val string, literal_quote bool) string {
 		return utils.QuoteStringForSH(val)
 	}
 	// See https://www.gnu.org/software/bash/manual/html_node/Double-Quotes.html
+	// Only plain $NAME and ${NAME} references are left unescaped so they are
+	// expanded by the remote shell, matching os.path.expandvars() used by the
+	// python bootstrap script. Every other $ is escaped, as forms such as
+	// $(cmd), $((expr)), ${x:=...} and ${x:offset} can execute arbitrary
+	// commands when the value comes from an untrusted source such as OSC 7.
 	b := strings.Builder{}
 	b.Grow(len(val) + 16)
 	b.WriteRune('"')
 	runes := []rune(val)
 	for i, ch := range runes {
-		if ch == '\\' || ch == '`' || ch == '"' || (ch == '$' && i+1 < len(runes) && runes[i+1] == '(') {
-			// special chars are escaped
-			// $( is escaped to prevent execution
+		if ch == '\\' || ch == '`' || ch == '"' || (ch == '$' && !is_simple_sh_var_ref(runes[i+1:])) {
 			b.WriteRune('\\')
 		}
 		b.WriteRune(ch)
 	}
 	b.WriteRune('"')
 	return b.String()
+}
+
+func is_sh_name_start(ch rune) bool {
+	return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+func is_sh_name_char(ch rune) bool {
+	return is_sh_name_start(ch) || (ch >= '0' && ch <= '9')
+}
+
+// is_simple_sh_var_ref returns true if the text following a $ is NAME or {NAME}
+func is_simple_sh_var_ref(after []rune) bool {
+	if len(after) == 0 {
+		return false
+	}
+	if is_sh_name_start(after[0]) {
+		return true
+	}
+	if after[0] != '{' || len(after) < 3 || !is_sh_name_start(after[1]) {
+		return false
+	}
+	for _, ch := range after[2:] {
+		if ch == '}' {
+			return true
+		}
+		if !is_sh_name_char(ch) {
+			return false
+		}
+	}
+	return false
 }
 
 func (self *EnvInstruction) Serialize(for_python bool, get_local_env func(string) (string, bool)) string {
@@ -278,7 +312,11 @@ func excluded(pattern, path string) bool {
 	return false
 }
 
-func get_file_data(callback func(h *tar.Header, data []byte) error, seen map[file_unique_id]string, local_path, arcname string, exclude_patterns []string) error {
+// When on_error is not nil, the contents of directories that cannot be read are skipped after calling it
+func get_file_data(
+	callback func(h *tar.Header, data []byte) error, seen map[file_unique_id]string, local_path, arcname string, exclude_patterns []string,
+	on_error func(error),
+) error {
 	var s unix.Stat_t
 	if err := unix.Lstat(local_path, &s); err != nil {
 		return err
@@ -325,6 +363,9 @@ func get_file_data(callback func(h *tar.Header, data []byte) error, seen map[fil
 			ds := s
 			if x.path != local_path {
 				if err := unix.Lstat(x.path, &ds); err != nil || ds.Mode&unix.S_IFMT != unix.S_IFDIR {
+					if err != nil && on_error != nil {
+						on_error(fmt.Errorf("Not copied: %s with error: %w", x.path, err))
+					}
 					continue
 				}
 			}
@@ -332,6 +373,9 @@ func get_file_data(callback func(h *tar.Header, data []byte) error, seen map[fil
 			if err != nil {
 				if x.path == local_path {
 					return err
+				}
+				if on_error != nil {
+					on_error(fmt.Errorf("Not copied: %w", err))
 				}
 				continue
 			}
@@ -355,9 +399,12 @@ func get_file_data(callback func(h *tar.Header, data []byte) error, seen map[fil
 				if e.IsDir() {
 					stack = append(stack, entry{entry_path, aname})
 				} else {
-					err = get_file_data(callback, seen, entry_path, aname, exclude_patterns)
+					err = get_file_data(callback, seen, entry_path, aname, exclude_patterns, on_error)
 					if err != nil {
-						return err
+						if on_error == nil {
+							return err
+						}
+						on_error(fmt.Errorf("Not copied: %w", err))
 					}
 				}
 			}
@@ -367,11 +414,11 @@ func get_file_data(callback func(h *tar.Header, data []byte) error, seen map[fil
 		if prev, ok := seen[fid]; ok { // Hard link
 			return cb(&tar.Header{Typeflag: tar.TypeLink, Linkname: prev}, nil, arcname, &s)
 		}
-		seen[fid] = arcname
 		data, err := os.ReadFile(local_path)
 		if err != nil {
 			return err
 		}
+		seen[fid] = arcname // only now, as hard links must be to something that was added
 		err = cb(&tar.Header{Typeflag: tar.TypeReg}, data, arcname, &s)
 		if err != nil {
 			return err
@@ -380,12 +427,36 @@ func get_file_data(callback func(h *tar.Header, data []byte) error, seen map[fil
 	return nil
 }
 
-func (ci *CopyInstruction) get_file_data(callback func(h *tar.Header, data []byte) error, seen map[file_unique_id]string) (err error) {
+func (ci *CopyInstruction) get_file_data(
+	callback func(h *tar.Header, data []byte) error, seen map[file_unique_id]string, on_error func(error),
+) (err error) {
 	ep := ci.exclude_patterns
 	for _, folder_name := range []string{"__pycache__", ".DS_Store"} {
 		ep = append(ep, "**/"+folder_name, "**/"+folder_name+"/**")
 	}
-	return get_file_data(callback, seen, ci.local_path, ci.arcname, ep)
+	return get_file_data(callback, seen, ci.local_path, ci.arcname, ep, on_error)
+}
+
+// Add the files of the instructions. Without on_error the first failure is returned,
+// otherwise it is called for what cannot be copied and the rest is added.
+func add_copy_files(
+	instructions []*CopyInstruction, callback func(h *tar.Header, data []byte) error, seen map[file_unique_id]string,
+	on_error func(error),
+) error {
+	for _, ci := range instructions {
+		// tar refuses to extract these, failing for all the files
+		if on_error != nil && slices.Contains(strings.Split(ci.arcname, "/"), "..") {
+			on_error(fmt.Errorf("Not copied: %s as its destination contains ..", ci.local_path))
+			continue
+		}
+		if err := ci.get_file_data(callback, seen, on_error); err != nil {
+			if on_error == nil {
+				return err
+			}
+			on_error(fmt.Errorf("Not copied: %w", err))
+		}
+	}
+	return nil
 }
 
 type ConfigSet struct {
@@ -427,6 +498,61 @@ func (self *ConfigSet) line_handler(key, val string) error {
 		self.all_configs = append(self.all_configs, c)
 	}
 	return c.Parse(key, val)
+}
+
+// RemoteFileCommand returns the shell code to open files with on host, which
+// can include a username. If user is not empty it is used instead. The options
+// are those for the kitten ssh command line, of which --kitten overrides
+// ssh.conf. Also returns the lines of the configuration that were ignored.
+func RemoteFileCommand(host, user string, options []string) (string, []config.ConfigLine, error) {
+	h, err := load_config_of_domain_host(host, user, options)
+	if err != nil {
+		return "", nil, err
+	}
+	ans := strings.TrimSpace(h.opts.Remote_file_command)
+	if ans == "" {
+		// the file itself would be run
+		return NewConfig().Remote_file_command, h.bad_lines, nil
+	}
+	if err = check_takes_argument(ans); err != nil {
+		return "", nil, fmt.Errorf("Invalid remote_file_command: %s: %w", ans, err)
+	}
+	return ans, h.bad_lines, nil
+}
+
+// check_takes_argument returns an error if an argument added at the end of the
+// shell code would not be passed to its last command
+func check_takes_argument(code string) error {
+	var quote, previous rune
+	escaped, ends_with_operator := false, false
+	for _, ch := range code {
+		is_operator := false
+		switch {
+		case escaped:
+			escaped = false
+		case ch == '\\' && quote != '\'':
+			escaped = true
+		case quote != 0:
+			if ch == quote {
+				quote = 0
+			}
+		case ch == '\'' || ch == '"':
+			quote = ch
+		case ch == '#' && (previous == 0 || strings.ContainsRune(" \t\n;&|()<>", previous)):
+			return errors.New("it must not contain comments")
+		default:
+			is_operator = strings.ContainsRune(";&|<>", ch)
+		}
+		ends_with_operator = is_operator
+		previous = ch
+		if escaped {
+			previous = '\\'
+		}
+	}
+	if ends_with_operator {
+		return errors.New("it must not end with an operator, as the path to the file is added after it")
+	}
+	return nil
 }
 
 func load_config(hostname_to_match string, username_to_match string, overrides []string, paths ...string) (*Config, []config.ConfigLine, error) {

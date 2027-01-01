@@ -221,7 +221,10 @@ type icon_display struct {
 	detection_done  bool
 	files_supported bool
 	detection_id    uint32
-	temp_files      []string
+
+	verified_files_supported bool
+	verified_detection_id    uint32
+	temp_files               []string
 
 	next_id     uint32
 	transmitted map[string]uint32 // rendered icon path -> image id
@@ -269,12 +272,21 @@ func (d *icon_display) Initialize(lp *loop.Loop) {
 	}
 	d.detection_id = d.next_id
 	d.next_id++
+	d.verified_detection_id = d.next_id
+	d.next_id++
 	// Sent before the graphics protocol query, so that its reply, if any,
 	// is received before the reply to that query
 	lp.QueueWriteString(glyphs.SupportQuery)
-	gc := d.new_command()
-	gc.SetTransmission(graphics.GRT_transmission_tempfile).SetAction(graphics.GRT_action_query).SetImageId(d.detection_id).SetDataWidth(1).SetDataHeight(1).SetFormat(graphics.GRT_format_rgb)
-	_ = gc.WriteWithPayloadToLoop(lp, []byte(tf.Name()))
+	query := func(id uint32, t graphics.GRT_t, payload []byte) {
+		gc := d.new_command()
+		gc.SetTransmission(t).SetAction(graphics.GRT_action_query).SetImageId(id).SetDataWidth(1).SetDataHeight(1).SetFormat(graphics.GRT_format_rgb)
+		_ = gc.WriteWithPayloadToLoop(lp, payload)
+	}
+	// before the t=t query, which removes the file
+	if payload, err := graphics.VerifiedFilePayload(tf.Name()); err == nil {
+		query(d.verified_detection_id, graphics.GRT_transmission_verified_file, payload)
+	}
+	query(d.detection_id, graphics.GRT_transmission_tempfile, []byte(tf.Name()))
 }
 
 // HandleGraphicsCommand processes responses from the terminal, returning
@@ -284,6 +296,9 @@ func (d *icon_display) HandleGraphicsCommand(gc *graphics.GraphicsCommand) bool 
 		d.detection_done = true
 		d.files_supported = gc.ResponseMessage() == "OK"
 		return true
+	}
+	if gc.ImageId() == d.verified_detection_id && !d.detection_done {
+		d.verified_files_supported = gc.ResponseMessage() == "OK"
 	}
 	return false
 }
@@ -376,9 +391,9 @@ func (d *icon_display) transmit(lp *loop.Loop, ii icon_info) (id uint32, err err
 	d.next_id++
 	gc := d.new_command()
 	gc.SetAction(graphics.GRT_action_transmit).SetImageId(id).SetFormat(graphics.GRT_format_png).SetQuiet(graphics.GRT_quiet_silent)
-	if d.files_supported {
-		gc.SetTransmission(graphics.GRT_transmission_file)
-		err = gc.WriteWithPayloadToLoop(lp, []byte(ii.path))
+	if d.files_supported || d.verified_files_supported {
+		payload := gc.SetFile(ii.path, d.verified_files_supported)
+		err = gc.WriteWithPayloadToLoop(lp, payload)
 	} else {
 		var data []byte
 		if data, err = os.ReadFile(ii.path); err != nil {
@@ -419,41 +434,10 @@ func (d *icon_display) Place(lp *loop.Loop, ii icon_info, placement_id uint32, x
 	if err != nil {
 		return err
 	}
-	cw, ch := max(1, int(sz.CellWidth)), max(1, int(sz.CellHeight))
-	box_w, box_h := width_cells*cw, height_cells*ch
-	// The top of the part of the box that is drawn, in pixels
-	visible_top := skip_rows * ch
 	gc := d.new_command()
 	gc.SetAction(graphics.GRT_action_display).SetImageId(id).SetPlacementId(placement_id).SetCursorMovement(graphics.GRT_cursor_static).SetQuiet(graphics.GRT_quiet_silent)
-	// The terminal scales the image to exactly fill the specified number of
-	// rows or columns, preserving the aspect ratio when only one is
-	// specified. When part of the image is not drawn, only the rest of it
-	// is placed, using a source rectangle.
-	if ii.width*box_h <= ii.height*box_w {
-		// fills the height, center horizontally
-		left := (box_w - ii.width*box_h/ii.height) / 2
-		x += left / cw
-		gc.SetXOffset(uint64(left % cw))
-		if skip_rows > 0 {
-			src_top := visible_top * ii.height / box_h
-			gc.SetTopEdge(uint64(src_top)).SetHeight(uint64(ii.height - src_top))
-			y += skip_rows
-		}
-		gc.SetRows(uint64(height_cells - skip_rows))
-	} else {
-		// fills the width, center vertically
-		height := ii.height * box_w / ii.width
-		top := (box_h - height) / 2
-		if top >= visible_top {
-			y += top / ch
-			gc.SetYOffset(uint64(top % ch))
-		} else {
-			src_top := (visible_top - top) * ii.height / max(1, height)
-			gc.SetTopEdge(uint64(src_top)).SetHeight(uint64(max(1, ii.height-src_top)))
-			y += skip_rows
-		}
-		gc.SetColumns(uint64(width_cells))
-	}
+	dx, dy := gc.FitInBox(ii.width, ii.height, width_cells, height_cells, skip_rows, int(sz.CellWidth), int(sz.CellHeight))
+	x, y = x+dx, y+dy
 	lp.MoveCursorTo(x+1, y+1)
 	if err = gc.WriteWithPayloadToLoop(lp, nil); err != nil {
 		return err

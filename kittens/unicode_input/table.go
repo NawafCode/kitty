@@ -50,18 +50,12 @@ func ljust(s string, sz int) string {
 	return s
 }
 
-type scroll_data struct {
-	num_items_per_page int
-	scroll_rows        int
-}
-
 type table struct {
 	emoji_variation      string
 	layout_dirty         bool
 	last_rows, last_cols int
 	codepoints           []rune
 	current_idx          int
-	scroll_data          scroll_data
 	text                 string
 	num_cols, num_rows   int
 	mode                 Mode
@@ -86,7 +80,6 @@ func (self *table) current_codepoint() rune {
 }
 
 func (self *table) set_codepoints(codepoints []rune, mode Mode, current_idx int) {
-	delta := len(codepoints) - len(self.codepoints)
 	self.codepoints = codepoints
 	if self.codepoints != nil && mode != FAVORITES && mode != HEX {
 		slices.Sort(self.codepoints)
@@ -98,9 +91,6 @@ func (self *table) set_codepoints(codepoints []rune, mode Mode, current_idx int)
 	}
 	if self.current_idx >= len(self.codepoints) {
 		self.current_idx = 0
-	}
-	if delta != 0 {
-		self.scroll_data = scroll_data{}
 	}
 }
 
@@ -129,6 +119,8 @@ func (self *table) layout(rows, cols int) string {
 	}
 	self.last_cols, self.last_rows = cols, rows
 	self.layout_dirty = false
+	// There may be no space left for the table in small windows
+	rows = max(1, rows)
 	var as_parts func(int, rune) cell_data
 	var cell func(int, cell_data)
 	var idx_size, space_for_desc int
@@ -149,7 +141,7 @@ func (self *table) layout(rows, cols int) string {
 			}
 			desc_width := wcswidth.Stringwidth(cd.desc)
 			if desc_width > space_for_desc {
-				text += cd.desc[:space_for_desc-1] + "…"
+				text += cd.desc[:max(0, space_for_desc-1)] + "…"
 			} else {
 				text += cd.desc
 				extra := space_for_desc - desc_width
@@ -187,15 +179,11 @@ func (self *table) layout(rows, cols int) string {
 	}
 	idx_size = len(encode_hint(num - 1))
 
-	parts := make([]cell_data, len(self.codepoints))
-	for i, ch := range self.codepoints {
-		parts[i] = as_parts(i, ch)
-	}
 	longest := 0
 	switch self.mode {
 	case NAME:
-		for _, p := range parts {
-			longest = utils.Max(longest, idx_size+2+len(p.desc)+2)
+		for _, ch := range self.codepoints {
+			longest = max(longest, idx_size+2+len(unicode_names.NameForCodePoint(ch))+2)
 		}
 	default:
 		longest = idx_size + 3
@@ -209,17 +197,10 @@ func (self *table) layout(rows, cols int) string {
 	space_for_desc = col_width - 2 - idx_size - 4
 	self.num_rows = rows
 	rows_left := rows
-	if self.scroll_data.num_items_per_page != self.num_cols*self.num_rows {
-		self.update_scroll_data()
-	}
-	skip_scroll := self.scroll_data.scroll_rows * self.num_cols
-
-	for i, cd := range parts {
-		if skip_scroll > 0 {
-			skip_scroll -= 1
-			continue
-		}
-		cell(i, cd)
+	// Show the page containing the current item
+	items_per_page := self.num_rows * self.num_cols
+	for i := self.current_idx - self.current_idx%items_per_page; i < num; i++ {
+		cell(i, as_parts(i, self.codepoints[i]))
 		output.WriteString("  ")
 		if self.num_cols == 1 || (i > 0 && (i+1)%self.num_cols == 0) {
 			rows_left -= 1
@@ -232,12 +213,6 @@ func (self *table) layout(rows, cols int) string {
 
 	self.text = output.String()
 	return self.text
-}
-
-func (self *table) update_scroll_data() {
-	self.scroll_data.num_items_per_page = self.num_rows * self.num_cols
-	page_num := self.current_idx / self.scroll_data.num_items_per_page
-	self.scroll_data.scroll_rows = self.num_rows * page_num
 }
 
 func (self *table) move_current(rows, cols int) {
@@ -254,5 +229,4 @@ func (self *table) move_current(rows, cols int) {
 		self.current_idx = utils.Max(0, utils.Min(self.current_idx, len(self.codepoints)-1))
 		self.layout_dirty = true
 	}
-	self.update_scroll_data()
 }

@@ -470,6 +470,10 @@ func (self *line_builder) add_escape_code(code string) {
 	self.buf = append(self.buf, code...)
 }
 
+func (self *line_builder) add_escape_codes(codes []byte) {
+	self.buf = append(self.buf, codes...)
+}
+
 func (self *line_builder) add_escape_code2(prefix string, body []byte, suffix string) {
 	self.buf = append(self.buf, prefix...)
 	self.buf = append(self.buf, body...)
@@ -582,6 +586,22 @@ func (self *wrapper) print_word() {
 		self.end_current_line()
 		w = self.current_word.width()
 	}
+	self.apply_escape_codes()
+	self.current_word.reset(func(word []byte) {
+		self.current_line.add_word(word, w)
+	})
+}
+
+// Move escape codes that are not yet followed by any text to the current line,
+// so that they stay before the whitespace that comes after them.
+func (self *wrapper) flush_escape_codes() {
+	if !self.current_word.has_text() && !self.current_word.is_empty() {
+		self.apply_escape_codes()
+		self.current_word.reset(self.current_line.add_escape_codes)
+	}
+}
+
+func (self *wrapper) apply_escape_codes() {
 	for _, e := range self.current_word.escape_codes {
 		if e.suffix != "" {
 			self.hyperlink.apply_osc(e.body)
@@ -589,9 +609,6 @@ func (self *wrapper) print_word() {
 			self.sgr.apply_csi(e.body)
 		}
 	}
-	self.current_word.reset(func(word []byte) {
-		self.current_line.add_word(word, w)
-	})
 }
 
 func is_space(ch rune) bool {
@@ -608,6 +625,10 @@ func (self *wrapper) handle_rune(ch rune) error {
 		}
 		if self.current_line.cursor_pos >= self.width {
 			self.end_current_line()
+		}
+		// When trimming, escape codes must not come between the spaces to trim
+		if !self.trim_whitespace {
+			self.flush_escape_codes()
 		}
 		self.current_line.add_space(ch, self.trim_whitespace)
 	} else {
@@ -676,7 +697,33 @@ type WrapOptions struct {
 	Indent                  string // indent to add at the start of every line all formatting is cleared for the indent.
 }
 
+// Wrap text consisting only of printable ASCII characters
+func wrap_printable_ascii(text string, width int) []string {
+	ans := make([]string, 0, 1+len(text)/(width/2+1))
+	for len(text) > width {
+		n := width
+		if text[n] != ' ' {
+			if idx := strings.LastIndexByte(text[:n], ' '); idx >= 0 {
+				n = idx + 1
+			}
+		}
+		ans = append(ans, text[:n])
+		text = text[n:]
+	}
+	return append(ans, text)
+}
+
 func WrapTextAsLines(text string, width int, opts WrapOptions) []string {
+	if opts == (WrapOptions{}) {
+		if w, ok := wcswidth.SimpleStringwidth(text, len(text)); ok {
+			if w <= max(2, width) {
+				return []string{text}
+			}
+			if w == len(text) {
+				return wrap_printable_ascii(text, max(2, width))
+			}
+		}
+	}
 	w := new_wrapper(opts, width)
 	return w.wrap_text(text)
 }

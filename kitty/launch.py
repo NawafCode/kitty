@@ -9,19 +9,22 @@ from contextlib import suppress
 from copy import copy
 from typing import Any, Literal, NamedTuple, TypedDict
 
-from .boss import Boss
-from .child import Child
+from .boss import Boss, stdin_places_images
+from .child import BaseChild
 from .cli import parse_args
 from .cli_stub import LaunchCLIOptions
 from .clipboard import set_clipboard_string, set_primary_selection
 from .constants import is_wayland
+from .domains import DomainWindow, address_of_domain, is_remote_domain
 from .fast_data_types import (
     COLOR_LAYER_WINDOW,
+    GraphicsManager,
     add_timer,
     current_focused_os_window_id,
     get_boss,
     get_options,
     get_os_window_title,
+    monotonic,
     patch_color_profiles,
 )
 from .launch_wrapper import LaunchRequest
@@ -422,6 +425,16 @@ command within a session file has no effect as the window is always added to the
 session belonging to that file.
 
 
+--domain
+Run the program in the specified :doc:`domain </kittens/daemon>`, so that it keeps running when kitty
+quits. Either the :ref:`alias <domain_aliases>` of a domain or an address, such as :code:`local:`.
+Use :code:`.` for the domain of the :option:`source window <launch --source-window>`, if any.
+By default, the program is run in the domain of the :option:`source window <launch --source-window>`
+when :option:`launch --cwd` is set to use the working directory from that window, otherwise it is
+run by kitty itself. To force it to be run by kitty itself, use the value :code:`!`. Has no effect for the
+:code:`background`, :code:`clipboard` and :code:`primary` types.
+
+
 --env
 {env_docs}
 
@@ -591,6 +604,21 @@ edges). This is useful if you want to pipe to program that wants to duplicate
 the screen layout of the screen.
 
 
+--stdin-add-image-placements
+type=bool-set
+When using :option:`--stdin-source <launch --stdin-source>` with
+:option:`--stdin-add-formatting <launch --stdin-add-formatting>`, also add the
+escape codes that place the images, and give the images to the new window, for
+programs that support this, such as the :doc:`pager kitten </kittens/pager>`
+with :code:`--role=scrollback`. Other programs must follow the :code:`images`
+feature of :ref:`scrollback pagers <scrollback_pager_features>`. Only the text
+of the main screen with its scrollback, as with :code:`@screen_scrollback`, and
+the output of commands can have images, not for instance :code:`@screen`. Cannot
+be used with types that do not create a window, such as :code:`background`. In
+a window of a :doc:`domain </kittens/daemon>`, the images are lost when kitty
+reattaches to it.
+
+
 --marker
 Create a marker that highlights text in the newly created window. The syntax is
 the same as for the :ac:`toggle_marker` action (see :doc:`/marks`).
@@ -630,8 +658,9 @@ desktop environment/window manager. It never works on Wayland.
 
 
 --logo
-completion=type:file ext:png group:"PNG images" relative:conf
-Path to a PNG image to use as the logo for the newly created window. See
+completion=type:file ext:png,jpg,jpeg,webp,gif,bmp,tiff,jxl group:"Images" relative:conf
+Path to an image to use as the logo for the newly created window. Must be in
+PNG/JPEG/WEBP/GIF/TIFF/BMP/JXL format. See
 :opt:`window_logo_path`. Relative paths are resolved from the kitty configuration directory.
 
 
@@ -708,9 +737,21 @@ def parse_launch_args(args: Sequence[str] | None = None) -> LaunchSpec:
     return LaunchSpec(opts, args)
 
 
-def get_env(opts: LaunchCLIOptions, active_child: Child | None = None, base_env: dict[str, str] | None = None) -> dict[str, str]:
+def remote_domain_for_launch(opts: LaunchCLIOptions, source_child: BaseChild) -> str:
+    """The domain on another computer in which the program will be run, if any. Only its own environment is meaningful there."""
+    if opts.type in non_window_launch_types:
+        return ''  # always run on this computer
+    if opts.domain == '.' or (not opts.domain and opts.cwd in CwdRequestType.__members__):
+        return source_child.remote_domain
+    if opts.domain in (None, '', '!'):
+        return ''
+    ans = address_of_domain(opts.domain or '')
+    return ans if is_remote_domain(ans) else ''
+
+
+def get_env(opts: LaunchCLIOptions, active_child: BaseChild | None = None, base_env: dict[str, str] | None = None) -> dict[str, str]:
     env: dict[str, str] = {}
-    if opts.copy_env and active_child:
+    if opts.copy_env and active_child and active_child.remote_domain == remote_domain_for_launch(opts, active_child):
         env.update(active_child.foreground_environ)
     if base_env is not None:
         env.update(base_env)
@@ -990,7 +1031,7 @@ def process_exit_token_pipe(token: str) -> int:
     return r
 
 
-def watch_for_held_program_exit(boss: Boss, window: Window, token: str, child_death_callback: Callable[[int, Exception | None], None]) -> None:
+def watch_for_held_program_exit(window: Window, token: str, child_death_callback: Callable[[int, Exception | None], None]) -> None:
     # The program run with --hold is run by the run-shell kitten, which then
     # runs the shell, so it tells kitty when the program exits, with the token.
     # If it does not, because the window is closed before the program exits or
@@ -1005,7 +1046,7 @@ def watch_for_held_program_exit(boss: Boss, window: Window, token: str, child_de
 
     reported = False
     window.on_held_program_exit = token.encode(), report
-    boss.monitor_pid(window.child.pid or 0, report)
+    window.child.notify_on_exit(report)
 
 
 def _launch(
@@ -1024,6 +1065,7 @@ def _launch(
     expand_cwd: bool = True,
     *,
     overlay_target: Window | None = None,
+    domain_window: DomainWindow | None = None,
 ) -> Window | None:
     source_window = boss.active_window_for_cwd
     if opts.source_window:
@@ -1124,6 +1166,13 @@ def _launch(
     if opts.copy_colors and source_window:
         kw['copy_colors_from'] = source_window
     pipe_data: dict[str, Any] = {}
+    # the images placed by the text given to the new window
+    images: GraphicsManager | None = None
+    if opts.stdin_add_image_placements:
+        if not opts.stdin_add_formatting:
+            raise ValueError('--stdin-add-image-placements requires --stdin-add-formatting')
+        if opts.type in non_window_launch_types:
+            raise ValueError(f'--stdin-add-image-placements cannot be used with --type={opts.type}')
     if opts.stdin_source != 'none':
         q = str(opts.stdin_source)
         if opts.stdin_add_formatting:
@@ -1137,17 +1186,28 @@ def _launch(
                 '@last_visited_cmd_output',
             ):
                 q = f'@ansi_{q[1:]}'
+        images_from: Window | None = None
+        if opts.stdin_add_image_placements:
+            # the active window changes when the new window is created
+            w = source_window or boss.active_window
+            if w is not None and stdin_places_images(w, q):
+                images_from = w
         if opts.stdin_add_line_wrap_markers:
             q += '_wrap'
-        penv, stdin = boss.process_stdin_source(window=source_window, stdin=q, copy_pipe_data=pipe_data)
+        penv, stdin = boss.process_stdin_source(window=source_window, stdin=q, copy_pipe_data=pipe_data, add_image_placements=images_from is not None)
         if stdin:
             kw['stdin'] = stdin
+            if images_from is not None:
+                # copied now, as creating the new window can resize the source window, losing images from it
+                images = images_from.screen.images_for_pager()
             if penv:
                 env.update(penv)
 
     cmd = args or None
     if opts.copy_cmdline and source_child:
-        cmd = source_child.foreground_cmdline
+        # what another computer says is running there must not be run on this one
+        if not source_child.remote_domain or source_child.remote_domain == remote_domain_for_launch(opts, source_child):
+            cmd = source_child.foreground_cmdline
     active = boss.active_window
     # Checked before creating the new window, as a new OS window can take the focus
     kitty_was_focused = current_focused_os_window_id() > 0
@@ -1205,9 +1265,12 @@ def _launch(
             # Background processes are not run via Child, which handles
             # programs that are not in PATH, such as via exe_search_path
             cmd = [which(cmd[0]) or cmd[0]] + cmd[1:]
+        if (cwd := kw['cwd']) and kw['expand_cwd']:
+            # As is done for windows by Child
+            cwd = os.path.expandvars(os.path.expanduser(cwd))
         boss.run_background_process(
             cmd,
-            cwd=kw['cwd'],
+            cwd=cwd,
             cwd_from=kw['cwd_from'],
             env=env or None,
             stdin=kw['stdin'],
@@ -1236,12 +1299,24 @@ def _launch(
             case '':
                 if kw['cwd_from'] is not None and source_window:
                     add_to_session = source_window.effective_session_name
+        match opts.domain or '':
+            case '' | '.' as q:
+                # anything using the working directory of a window has to run on the same computer
+                if source_child and (q == '.' or kw['cwd_from'] is not None):
+                    domain, domain_window = source_child.domain_address, DomainWindow(source_child.domain_group)
+                else:
+                    domain, domain_window = '', DomainWindow()
+            case '!':
+                domain, domain_window = '', DomainWindow()
+            case _:
+                domain, domain_window = address_of_domain(opts.domain or ''), domain_window or DomainWindow()
         kw['hold'] = opts.hold
         dock_owner: WindowGroup | None = None
         if opts.type in dock_launch_types:
             kw['dock'] = dock_spec_from_opts(opts)
         elif opts.type in float_launch_types:
             kw['floating'] = parse_float_spec(*opts.float_spec)
+        boss.ensure_room_for_child()
         if force_target_tab and target_tab is not None:
             tab = target_tab
         else:
@@ -1274,6 +1349,8 @@ def _launch(
                     dock_owner=dock_owner,
                     launch_request=launch_request,
                     process_exit_token_fd=token_fd,
+                    domain=domain,
+                    domain_window=domain_window,
                     **kw,
                 )
             finally:
@@ -1281,11 +1358,16 @@ def _launch(
                 if token_fd > -1:
                     os.close(token_fd)
             new_window.created_in_session_name = add_to_session
+            if opts.stdin_source != 'none' and source_window:
+                new_window.set_text_source(source_window)
+            if images is not None:
+                # given to the program when it is ready, see Window.handle_overlay_ready()
+                new_window.screen.use_pager_images(images)
             if child_death_callback is not None:
                 if process_exit_token:
-                    watch_for_held_program_exit(boss, new_window, process_exit_token, child_death_callback)
+                    watch_for_held_program_exit(new_window, process_exit_token, child_death_callback)
                 else:
-                    boss.monitor_pid(new_window.child.pid or 0, child_death_callback)
+                    new_window.child.notify_on_exit(child_death_callback)
             if new_window.creation_spec:
                 if opts.watcher:
                     new_window.creation_spec = new_window.creation_spec._replace(watchers=tuple(opts.watcher))
@@ -1296,6 +1378,8 @@ def _launch(
         if spacing:
             patch_window_edges(new_window, spacing)
             tab.relayout()
+        if opts.copy_colors and opts.type not in ('overlay', 'overlay-main'):
+            new_window.forget_inherited_domain_colors()
         if opts.color:
             apply_colors(new_window, opts.color)
         if opts.keep_focus:
@@ -1357,6 +1441,7 @@ def launch(
     expand_cwd: bool = True,
     *,
     overlay_target: Window | None = None,
+    domain_window: DomainWindow | None = None,
 ) -> Window | None:
     if opts.keep_focus and is_modal_launch(opts):
         # A modal window always takes the focus, it keeps it until it is closed
@@ -1381,6 +1466,7 @@ def launch(
             use_launch_wrapper,
             expand_cwd,
             overlay_target=overlay_target,
+            domain_window=domain_window,
         )
     finally:
         if opts.keep_focus and active:
@@ -1464,7 +1550,6 @@ class EditRequest(NamedTuple):
     file_size: int
     file_data: bytes
     version: int
-    abort_signaled: AbortSignal
 
 
 def parse_edit_message(msg: str) -> EditRequest:
@@ -1479,8 +1564,7 @@ def parse_edit_message(msg: str) -> EditRequest:
     file_size = -1
     file_data = b''
     version = 0
-    abort_signaled: AbortSignal = ''
-    simple = 'file_inode', 'file_data', 'abort_signaled', 'version'
+    simple = 'file_inode', 'file_data', 'version'
     for k, v in parse_message(msg, simple):
         if k == 'file_inode':
             parts = v.split(':')
@@ -1498,11 +1582,7 @@ def parse_edit_message(msg: str) -> EditRequest:
             version = int(v)
         elif k == 'cwd':
             cwd = v
-        elif k == 'abort_signaled':
-            # interrupt is the only abort signal clients can send, the other
-            # values of abort_signaled are used for internal state only.
-            abort_signaled = 'interrupt' if v else ''
-    return EditRequest(args, cwd, file_inode, file_size, file_data, version, abort_signaled)
+    return EditRequest(args, cwd, file_inode, file_size, file_data, version)
 
 
 class EditCmd:
@@ -1528,6 +1608,7 @@ class EditCmd:
         'opts',
         'source_window_id',
         'tdir',
+        'token',
         'version',
     )
     abort_signaled: AbortSignal
@@ -1538,6 +1619,8 @@ class EditCmd:
         # even if parsing the message below fails
         self.child_is_remote = child_is_remote
         self.tdir = ''
+        # needed to abort the edit
+        self.token = -1
         self.abort_signaled = ''
         self.file_name = self.file_localpath = ''
         self.source_window_id = self.editor_window_id = -1
@@ -1549,9 +1632,6 @@ class EditCmd:
         self.file_size = req.file_size
         self.file_data = req.file_data
         self.version = req.version
-        self.abort_signaled = req.abort_signaled
-        if self.abort_signaled:
-            return
         if self.version > 0:
             raise ValueError(f'Unsupported version received in edit protocol: {self.version}')
         self.opts, extra_args = parse_opts_for_clone(['--type=overlay'] + self.args)
@@ -1625,9 +1705,10 @@ class EditCmd:
         if source_window is not None and not self.is_local_file:
             mtime = self.file_mod_time
             if mtime != self.last_mod_time:
+                if not self.send_data(source_window, 'UPDATE', self.read_data()):
+                    self.schedule_check()  # try again
+                    return
                 self.last_mod_time = mtime
-                data = self.read_data()
-                self.send_data(source_window, 'UPDATE', data)
         editor_window = boss.window_id_map.get(self.editor_window_id)
         if editor_window is None:
             if self.editor_exit_code is None:
@@ -1641,23 +1722,14 @@ class EditCmd:
         else:
             self.schedule_check()
 
-    def send_data(self, window: Window, data_type: str, data: bytes = b'') -> None:
+    def send_data(self, window: Window, data_type: str, data: bytes = b'') -> bool:
         if not self.is_local_file and self.child_is_remote and not window.child_is_remote:
             self.abort_signaled = 'disconnected'
             get_boss().show_error(
                 'edit-in-kitty', f'Failed to sync file due to the SSH connection dropping. Your local changes can still be found at {self.file_localpath}'
             )
-            return
-        window.write_to_child(f'KITTY_DATA_START\n{data_type}\n')
-        if data:
-            import base64
-
-            mv = memoryview(base64.standard_b64encode(data))
-            while mv:
-                window.write_to_child(bytes(mv[:512]))
-                window.write_to_child('\n')
-                mv = mv[512:]
-        window.write_to_child('KITTY_DATA_END\n')
+            return True
+        return write_edit2_data(window, data_type, data)
 
 
 @run_once
@@ -1776,15 +1848,121 @@ class CloneCmd:
 edits_in_flight: dict[int, EditCmd] = {}
 
 
-def remote_edit(msg: str, window: Window) -> None:
+# The terminal replies of the edit2 protocol, see tools/cmd/edit_in_kitty. Any
+# output can contain its requests, and what is sent in reply is read by whatever
+# is running in the window, so replies must not contain newlines or carriage
+# returns, which would submit what has been typed at a shell prompt. A shell
+# reads the start of a DCS as a key binding, which can for example replace the
+# line with one from history, but without a newline nothing is run.
+
+
+# A token that has not been used for this long is replaced, so that one learnt by
+# a program in the past cannot be used by output printed later
+EDIT2_TOKEN_IDLE_TIMEOUT = 60.0
+
+
+def write_edit2_data(window: Window, data_type: str, data: bytes = b'') -> bool:
+    import base64
+
+    payload = base64.standard_b64encode(data).decode('ascii')
+    msg = f'\x1bP@kitty-edit2|{data_type};{payload}\x1b\\'
+    if data_type == 'UPDATE':  # the whole file
+        return window.write_reply_to_child(msg)
+    window.write_to_child(msg)
+    return True
+
+
+class EditHandshake:
+    """
+    Receive a request of the edit2 protocol. The program is sent a random token
+    which it has to send back with the request. Output that merely contains
+    escape codes cannot read the token, so it gets nothing else written to the
+    window and cannot open an editor.
+    """
+
+    def __init__(self) -> None:
+        self.token: int | None = None
+        self.chunks: list[str] = []
+        self.size = 0
+        self.last_used_at = 0.0
+
+    def reset(self) -> None:
+        self.token = None
+        self.chunks = []
+        self.size = 0
+
+    def handle(self, msg: str, window: Window) -> None:
+        action, _, rest = msg.partition(':')
+        now = monotonic()
+        expired = now - self.last_used_at > EDIT2_TOKEN_IDLE_TIMEOUT
+        if action == 'hello':
+            import secrets
+
+            # A pending token is kept, so that a hello printed by something else
+            # does not stop the program that is sending its request
+            if self.token is None or expired:
+                self.reset()
+                self.token = secrets.randbits(63)
+            self.last_used_at = now
+            write_edit2_data(window, 'TOKEN', str(self.token).encode())
+            return
+        token_text, _, payload = rest.partition(':')
+        try:
+            token = int(token_text)
+        except ValueError:
+            return
+        if action == 'abort':
+            q = edits_in_flight.get(window.id)
+            if q is not None and q.token == token:
+                q.abort_signaled = 'interrupt'
+                del edits_in_flight[window.id]
+        if token != self.token or expired:
+            return
+        self.last_used_at = now
+        if action == 'data':
+            num, _, chunk = payload.partition(':')
+            if num == '0':
+                # the start of a request, discard any abandoned one
+                self.chunks, self.size = [], 0
+            elif num != str(len(self.chunks)):
+                self.fail(window, 'with missing or repeated data')
+                return
+            self.chunks.append(chunk)
+            self.size += len(chunk)
+            max_size = get_options().clipboard_max_size * 1024 * 1024
+            if max_size > 0 and self.size > max_size:
+                self.fail(window, 'that is larger than clipboard_max_size')
+            return
+        data = ''.join(self.chunks)
+        self.reset()
+        if action == 'end':
+            remote_edit(data, window, token)
+
+    def fail(self, window: Window, why: str) -> None:
+        log_error(f'edit-in-kitty: ignoring a request {why}')
+        self.reset()
+        write_edit2_data(window, 'DONE', b'1')
+
+
+def remote_edit(msg: str, window: Window, token: int) -> None:
+    try:
+        start_remote_edit(msg, window, token)
+    except Exception as e:
+        log_error(f'edit-in-kitty: failed to start the editor: {e}')
+        # The program that asked for the edit waits until it gets a reply
+        write_edit2_data(window, 'DONE', b'1')
+        get_boss().show_error('edit-in-kitty', f'Failed to start the editor: {e}', window=window)
+
+
+def start_remote_edit(msg: str, window: Window, token: int) -> None:
     c = EditCmd(msg, window.child_is_remote)
-    if c.abort_signaled:
-        q = edits_in_flight.pop(window.id, None)
-        if q is not None:
-            q.abort_signaled = c.abort_signaled
-        return
+    c.token = token
     cmdline = get_editor(path_to_edit=c.file_localpath, line_number=c.line_number)
     c.opts.source_window = c.opts.next_to = f'id:{window.id}'
+    if c.opts.type in non_window_launch_types:
+        c.opts.type = 'overlay'  # the editor needs a window
+    if remote_domain_for_launch(c.opts, window.child):
+        c.opts.domain = '!'
     # The editor edits a temporary file kitty creates locally, so it must not
     # be run via the user's launch wrapper, which might run it in a container
     w = launch(get_boss(), c.opts, cmdline, use_launch_wrapper=False)
@@ -1796,21 +1974,17 @@ def remote_edit(msg: str, window: Window) -> None:
             q.abort_signaled = 'replaced'
         edits_in_flight[window.id] = c
         w.actions_on_close.append(c.on_edit_window_close)
-        editor_pid = w.child.pid
-        if editor_pid:
 
-            def on_editor_pid_death(wait_status: int, err: Exception | None) -> None:
-                c.editor_exit_code = os.waitstatus_to_exitcode(wait_status) if err is None else 1
-                c.check_status()
+        def on_editor_death(wait_status: int, err: Exception | None) -> None:
+            c.editor_exit_code = os.waitstatus_to_exitcode(wait_status) if err is None else 1
+            c.check_status()
 
-            try:
-                get_boss().monitor_pid(editor_pid, on_editor_pid_death)
-            except RuntimeError:
-                # PID monitoring table is full. The fallback timer in
-                # on_edit_window_close will set editor_exit_code to 0.
-                log_error('edit-in-kitty: PID monitoring table full, editor exit code will not be tracked')
-        else:
-            c.editor_exit_code = 0
+        try:
+            w.child.notify_on_exit(on_editor_death)
+        except RuntimeError as err:
+            # For example, because the PID monitoring table is full. The fallback
+            # timer in on_edit_window_close will set editor_exit_code to 0.
+            log_error(f'edit-in-kitty: the exit code of the editor will not be tracked: {err}')
         c.schedule_check()
 
 
@@ -1822,6 +1996,7 @@ def clone_and_launch(msg: str, window: Window) -> None:
         c.opts.cwd = c.cwd
     c.opts.copy_colors = True
     c.opts.copy_env = False
+    c.opts.domain = c.opts.domain or '.'
     if c.opts.type in non_window_launch_types:
         c.opts.type = 'window'
     env_to_serialize = c.env or {}

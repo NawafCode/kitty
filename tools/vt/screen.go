@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
+
+	"github.com/kovidgoyal/kitty/tools/wcswidth"
 )
 
 var _ = fmt.Print
@@ -89,6 +92,9 @@ type Screen struct {
 	url_ranges selections_state
 	// The configured colors and the colors changed by the program, see ColorProfile
 	ColorProfile ColorProfile
+	// The kitty specific colors programs can query with OSC 21, by their keys,
+	// set by the host. Those it does not set are reported as unknown fields.
+	KittyColors map[string]KittyColor
 	// The characters, other than letters and digits, that are part of words when selecting by word
 	SelectByWordCharacters, SelectByWordCharactersForward string
 	// The kitty options default_pointer_shape and pointer_shape_when_grabbed,
@@ -112,6 +118,14 @@ type Screen struct {
 	last_glyph_limit_gc_at time.Time
 	// The char repeated by RepeatCharacter, so that it does not allocate
 	repeat_buf *[64]rune
+	// The chars draw_combining_char_run() collects, here so that it does not have to be zeroed for every call
+	// a run of this many chars leaves no room in a cell for more, as it already has at least one
+	combining_run [max_num_codepoints_per_cell - 1]rune
+	// The last char that was not ASCII in the cell before drawn text and the segmentation state after it
+	last_segmented_char struct {
+		ch  rune
+		seg wcswidth.GraphemeSegmentationResult
+	}
 }
 
 func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
@@ -193,7 +207,7 @@ func (self *Screen) reset_state(is_hard_reset bool) {
 		self.Hyperlinks.Clear()
 		self.glyph_registry().clear_all()
 	}
-	self.Modes = ScreenModes{DECAWM: true, DECTCEM: true, DECARM: true}
+	self.Modes = default_screen_modes()
 	self.saved_modes = self.Modes
 	self.main_bidi_stash, self.bidi_rtl, self.saved_bidi_rtl = bidi_stash{}, false, false
 	self.active_hyperlink_id = 0
@@ -265,22 +279,42 @@ func (self *Screen) cursor_move(count uint, forward, allow_move_to_previous_line
 	}
 }
 
+// The cursor stops at the margin it moves towards, or at the edge of the
+// screen if it is already beyond that margin
 func (self *Screen) cursor_up(count uint, do_carriage_return bool, down bool) {
-	in_margins := self.cursor_within_margins()
+	y := self.Cursor.Y
 	if count == 0 {
 		count = 1
 	}
 	if down {
-		self.Cursor.Y += count
-	} else if count > self.Cursor.Y {
-		self.Cursor.Y = 0
+		bottom := self.lines - 1
+		if y <= self.margin_bottom {
+			bottom = self.margin_bottom
+		}
+		self.Cursor.Y = bottom
+		if count < bottom-y {
+			self.Cursor.Y = y + count
+		}
 	} else {
-		self.Cursor.Y -= count
+		top := uint(0)
+		if y >= self.margin_top {
+			top = self.margin_top
+		}
+		self.Cursor.Y = top
+		if count < y-top {
+			self.Cursor.Y = y - count
+		}
 	}
 	if do_carriage_return {
 		self.Cursor.X = 0
 	}
-	self.ensure_bounds(true, in_margins)
+	self.ensure_bounds(false, false)
+}
+
+// VPR, unlike CUD, is only limited by the bottom margin in origin mode
+func (self *Screen) VerticalPositionRelative(count uint) {
+	self.Cursor.Y += min(max(count, 1), self.lines)
+	self.ensure_bounds(false, true)
 }
 
 func (self *Screen) Backspace()            { self.cursor_move(1, false, true) }
@@ -325,6 +359,33 @@ func (self *Screen) SetMargins(top, bottom uint) {
 	}
 }
 
+// Turn the spaces in the count cells before the cursor into those of a tab, the
+// first of them being the tab cell, covering tab - 1 cells, when tab is
+// non-zero. See docs/misc-protocol.rst
+func (self *Screen) MarkTabCells(count, tab uint) {
+	end := min(self.Cursor.X, self.columns)
+	count = min(count, end)
+	if count == 0 {
+		return
+	}
+	cells := self.linebuf.cells_for_line(self.Cursor.Y)
+	for x := end - count; x < end; x++ {
+		c := &cells[x]
+		is_tab_cell := tab > 0 && x == end-count
+		if c.W2.Is_multicell() != 0 || !c.IsChar(' ') {
+			continue
+		}
+		c.W2.Set_natural_width(b2u8(!is_tab_cell))
+		if is_tab_cell {
+			c.Ch = Ch(0)
+			c.Ch.Set_ch_or_idx(self.text_cache.GetOrInsertChars([]rune{'\t', rune(min(tab-1, math.MaxUint16))}))
+			c.Ch.Set_is_idx(1)
+		}
+	}
+	self.linebuf.MarkLineDirty(self.Cursor.Y)
+	self.IsDirty = true
+}
+
 func (self *Screen) Tab() {
 	found := uint(0)
 	for i := self.Cursor.X + 1; i < self.columns; i++ {
@@ -347,14 +408,20 @@ func (self *Screen) Tab() {
 // Fill the cells of a tab with spaces, if they are all empty, marking the first
 // as a tab, see the use of '\t' in text cache entries in kitty/screen.c.
 func (self *Screen) fill_tab_cells(x, diff uint) {
-	cells := self.linebuf.Line(self.Cursor.Y).Cells[x : x+diff]
+	cells := self.linebuf.cells_for_line_untracked(self.Cursor.Y)[x : x+diff]
 	for i := range cells {
 		if c := &cells[i]; c.HasText() && !c.IsChar(' ') {
 			return
 		}
 	}
+	self.linebuf.note_written(self.Cursor.Y, x+diff)
 	for i := range cells {
-		cells[i].SetChar(' ')
+		c := &cells[i]
+		c.SetChar(' ')
+		// the cells after the tab cell, see is_tab_filler()
+		if c.W2.Is_multicell() == 0 {
+			c.W2.Set_natural_width(b2u8(i > 0))
+		}
 	}
 	var idx uint32
 	if diff < uint(len(self.tab_cache)) && self.tab_cache[diff] != 0 {
@@ -435,6 +502,7 @@ func (self *Screen) RestoreCursor() {
 	sp := self.savepoint()
 	if !sp.valid {
 		self.CursorPosition(1, 1)
+		self.Cursor.Style = CellStyle{}
 		self.set_mode_from_const(DECOM, false)
 		self.set_mode_from_const(DECSCNM, false)
 		self.charset = charset_state{}
@@ -450,6 +518,11 @@ func (self *Screen) RestoreCursor() {
 	self.Cursor.Y = min(self.Cursor.Y, self.lines-1)
 }
 
+func (self *Screen) clear_alt_screen() {
+	self.alt_linebuf.Clear()
+	self.alt_grman.clear(true)
+}
+
 func (self *Screen) toggle_screen_buffer(save_cursor, clear_alt_screen bool) {
 	to_alt := self.IsMainLineBuf()
 	// The regions are on the screen being switched away from
@@ -457,8 +530,7 @@ func (self *Screen) toggle_screen_buffer(save_cursor, clear_alt_screen bool) {
 	self.active_hyperlink_id = 0
 	if to_alt {
 		if clear_alt_screen {
-			self.alt_linebuf.Clear()
-			self.alt_grman.clear(true)
+			self.clear_alt_screen()
 		}
 		if save_cursor {
 			self.SaveCursor()
@@ -523,7 +595,8 @@ func (self *Screen) change_charset(which uint8) {
 }
 
 func (self *Screen) map_char(ch rune) rune {
-	if self.charset.current != nil && uint32(ch) < 256 {
+	// BEL to SI are control chars in all charsets
+	if self.charset.current != nil && uint32(ch) < 256 && (ch < 7 || ch > 0xf) {
 		return self.charset.current[ch]
 	}
 	return ch

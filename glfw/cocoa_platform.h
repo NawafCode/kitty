@@ -68,6 +68,7 @@ typedef bool (*GLFWhandleurlopen)(const char *);
 typedef void (*GLFWapplicationwillfinishlaunchingfun)(bool);
 typedef bool (*GLFWcocoatogglefullscreenfun)(GLFWwindow *);
 typedef void (*GLFWcocoarenderframefun)(GLFWwindow *);
+typedef void (*GLFWcocoafullscreenchangedfun)(GLFWwindow *, bool);
 
 typedef VkFlags VkMacOSSurfaceCreateFlagsMVK;
 typedef VkFlags VkMetalSurfaceCreateFlagsEXT;
@@ -142,6 +143,9 @@ typedef struct _GLFWwindowNS {
     bool retina;
     bool in_traditional_fullscreen;
     bool in_fullscreen_transition;
+    unsigned fullscreen_after_show_retries;
+    // A window created fullscreen that has not yet become fullscreen
+    bool fullscreen_after_show_pending;
     bool suppress_frame_constraints;
     id notch_cover_window;
     unsigned int notch_cover_color;
@@ -173,6 +177,8 @@ typedef struct _GLFWwindowNS {
     GLFWcocoatextinputfilterfun textInputFilterCallback;
     // The toggle fullscreen intercept callback
     GLFWcocoatogglefullscreenfun toggleFullscreenCallback;
+    // Called when a Cocoa fullscreen transition ends, successfully or not
+    GLFWcocoafullscreenchangedfun fullscreenChangedCallback;
     // Dead key state
     UInt32 deadKeyState;
 
@@ -185,6 +191,9 @@ typedef struct _GLFWwindowNS {
     // Whether a render frame has been requested for this window
     bool renderFrameRequested;
     GLFWcocoarenderframefun renderFrameCallback;
+    monotonic_t framePeriod;
+    // When drawing of the current contents started, as reported when requesting a render frame
+    monotonic_t lastDrawnAt;
     // update cursor after switching desktops with Mission Control
     bool delayed_cursor_update_requested;
     GLFWcocoarenderframefun resizeCallback;
@@ -202,6 +211,7 @@ typedef struct _GLFWlibraryNS {
     id delegate;
     bool finishedLaunching;
     bool cursorHidden;
+    bool search_menus_for_all_keys;
     TISInputSourceRef inputSource;
     IOHIDManagerRef hidManager;
     id unicodeData;
@@ -272,7 +282,7 @@ void *_glfwLoadLocalVulkanLoaderNS(void);
 void _glfwClearDisplayLinks(void);
 void _glfwRestartDisplayLinks(void);
 unsigned _glfwCreateDisplayLink(CGDirectDisplayID);
-void _glfwRequestRenderFrame(_GLFWwindow *w);
+void _glfwRequestRenderFrame(_GLFWwindow *w, bool without_delay);
 
 // event loop
 void _glfwCocoaPostEmptyEvent(void);

@@ -798,6 +798,44 @@ class TestMouse(BaseTest):
         self.ae(steps(LINES, [1.0, 0.1]), [-1, -1])
         self.ae(steps(V120, [120.0, 240.0]), [-1, -2])
 
+    def test_subpixel_scrollback_scroll(self):
+        s = self.create_screen(lines=3, scrollback=10, cell_height=20, options={'pixel_scroll': True, 'touch_scroll_multiplier': 1.0})
+        for _ in range(10):
+            parse_bytes(s, b'x\r\n')
+        w = create_mock_window(s)
+
+        def scroll(pixels):
+            send_mock_scroll_event_to_window(w, 2, 0.0, pixels, 0)  # High resolution scroll event
+
+        # Fractions must add up even when each event leaves the displayed position unchanged.
+        for _ in range(3):
+            scroll(0.2)
+        self.ae((s.scrolled_by, s.pixel_scroll_offset_y), (0, 1))
+
+        # Rendering at the top of the scrollback must not discard the pending fraction.
+        s.scroll_to_absolute(s.historybuf.count)
+        for _ in range(3):
+            scroll(-0.2)
+            s.update_only_line_graphics_data()
+        self.ae((s.scrolled_by, s.pixel_scroll_offset_y), (s.historybuf.count - 1, 19))
+
+        # An absolute scroll resets the fraction even when the displayed position is unchanged.
+        s.scroll_to_absolute(0)
+        scroll(0.4)
+        self.ae((s.scrolled_by, s.pixel_scroll_offset_y), (0, 0))
+        s.scroll_to_absolute(0)
+        scroll(0.2)
+        self.ae((s.scrolled_by, s.pixel_scroll_offset_y), (0, 0))
+        scroll(0.4)
+        self.ae((s.scrolled_by, s.pixel_scroll_offset_y), (0, 1))
+
+        # So does a relative scroll that cannot move.
+        s.scroll_to_absolute(0)
+        scroll(0.4)
+        s.scroll(1, False)
+        scroll(0.2)
+        self.ae((s.scrolled_by, s.pixel_scroll_offset_y), (0, 0))
+
     def test_wheel_events(self):
         LINES, V120, HIGHRES = 0, 1, 2  # GLFWOffsetType
         MOMENTUM_BEGAN, MOMENTUM_ACTIVE, MOMENTUM_ENDED = 1, 3, 4  # GLFWMomentumType
@@ -941,6 +979,12 @@ class TestMouse(BaseTest):
         )
         # The padding is in the window
         ae([e('move', 15, 50, 6000), e('move', 14, 50, 7000)], '5:S;1;2;5:1;30;0;1;0:6000', '3:S;1;2;6:1;30;0;1;0:7000')
+        # The top left pixel of the first cell is (0, 0) and fractions of a
+        # pixel are rounded down
+        ae([e('move', 20, 20, 8000)], '3:S;1;1;0;0;0;1;0:8000')
+        ae([e('move', 19.5, 19.5, 9000)], '3:S;1;1;1:1;1:1;0;1;0:9000')
+        ae([e('move', 29.75, 39.75, 10000)], '3:S;1;1;9;19;0;1;0:10000')
+        ae([e('move', 30, 40, 11000)], '3:S;2;2;10;20;0;1;0:11000')
         # Times are seconds:microseconds
         ae([e('move', 66, 50, 1000000)], '3:S;5;2;46;30;0;1;1:0')
         # Click counts: presses of the same button, each within the double

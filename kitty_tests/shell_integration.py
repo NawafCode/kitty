@@ -321,6 +321,65 @@ class ShellIntegration(BaseTest):
             # the integration replaces a literal newline with \n which bash renders as \r\n
             self.assertEqual(stripped.replace('\r\n', '\n'), original.replace('\r\n', '\n'), repr(ps1))
 
+    @unittest.skipUnless(bash_ok(), 'bash not installed, too old, or debug build')
+    def test_bash_strict_shell_options(self):
+        # errexit and nounset must not break the integration or exit the shell
+        for opts in ('-e', '-u', '-eu'):
+            for ps1 in ('prompt> ', 'line1\\nprompt> '):
+                with (
+                    self.subTest(opts=opts, ps1=ps1),
+                    self.run_shell(shell='bash', rc=f'set {opts}\nPS1="{ps1}"') as pty,
+                ):
+                    pty.wait_till(lambda: pty.screen_contents().count('prompt> ') == 1 and pty.screen.cursor.shape == CURSOR_BEAM)
+                    pty.send_cmd_to_child('echo "test-$-"')
+                    pty.wait_till(lambda: pty.screen_contents().count('prompt> ') == 2)
+                    output = pty.last_cmd_output()
+                    self.assertTrue(output.startswith('test-'), output)
+                    self.assertTrue(set(opts[1:]).issubset(output[5:]), output)
+                    # a change of the prompt must be noticed
+                    pty.send_cmd_to_child("PS1='a\\nnew> '")
+                    pty.wait_till(lambda: 'new> ' in pty.screen_contents().splitlines()[-1])
+                    pty.send_cmd_to_child('echo again')
+                    pty.wait_till(lambda: pty.screen_contents().count('new> ') == 3)
+                    self.assert_command(pty, 'echo again')
+
+    @unittest.skipUnless(bash_ok(), 'bash not installed, too old, or debug build')
+    def test_bash_strict_startup_files(self):
+        for name, rc in {
+            'last command fails': 'PS1="prompt> "\nset -e\n[ -f /nonexistent ] && y=1',
+            'PS2 is unset': 'PS1="prompt> "\nset -u\nunset PS2',
+        }.items():
+            with self.subTest(name), self.run_shell(shell='bash', rc=rc) as pty:
+                pty.wait_till(lambda: pty.screen_contents().count('prompt> ') == 1 and pty.screen.cursor.shape == CURSOR_BEAM)
+                self.assertNotIn('unbound', pty.screen_contents())
+                pty.send_cmd_to_child('echo works')
+                pty.wait_till(lambda: pty.screen_contents().count('prompt> ') == 2)
+                self.assert_command(pty, 'echo works')
+                self.assertNotIn('unbound', pty.screen_contents())
+
+    @unittest.skipUnless(bash_ok(), 'bash not installed, too old, or debug build')
+    def test_bash_manual_integration_strict_shell(self):
+        if self.with_kitten:
+            return
+        command = 'set -eu; source "$KITTY_BASH_INTEGRATION"; _ksi_prompt_command; COMP_WORDS=(kitten x); COMP_CWORD=1; _ksi_completions; printf done'
+        with tempfile.TemporaryDirectory() as home_dir:
+            kitten = os.path.join(home_dir, 'kitten')
+            with open(kitten, 'w') as f:
+                f.write('#!/bin/sh\nexit 1\n')
+            os.chmod(kitten, 0o755)
+            # a directory name that tries to end the escape code and set the title
+            cwd = os.path.join(home_dir, 'a\a\x1b]2;injected')
+            os.mkdir(cwd)
+            env = basic_shell_env(home_dir)
+            env['PATH'] = os.pathsep.join((home_dir, env['PATH']))
+            env['KITTY_BASH_INTEGRATION'] = os.path.join(shell_integration_dir, 'bash', 'kitty.bash')
+            env['KITTY_SHELL_INTEGRATION'] = 'enabled no-title no-prompt-mark no-sudo'
+            cp = run_interactive_bash(command, env, cwd=cwd, timeout=10)
+        self.assertEqual(cp.returncode, 0, cp.stderr.decode())
+        self.assertNotIn('unbound', cp.stderr.decode())
+        # an empty report replaces the one for the previous directory
+        self.assertEqual(cp.stdout.decode().replace('\x1b[5 q', ''), '\x1b]7;\x07done')
+
     @unittest.skipUnless(shutil.which('fish'), 'fish not installed')
     def test_fish_sudo_parser(self):
         if self.with_kitten:
@@ -330,6 +389,35 @@ class ShellIntegration(BaseTest):
             func = extract_sudo_function(f.read(), opening='function sudo', closing='end', witht='sudo TERMINFO="$TERMINFO" $argv', without='sudo $argv')
         self.assertIsNotNone(func)
         self.sudo_parser_tests(['fish', '--no-config', '-c'], func)
+
+    @unittest.skipUnless(shutil.which('fish'), 'fish not installed')
+    def test_fish_xdg_data_dirs(self):
+        if self.with_kitten:
+            return
+        # Removing the kitty directory from XDG_DATA_DIRS must not change whether it is a path variable
+        src = os.path.join(shell_integration_dir, 'fish', 'vendor_conf.d', 'kitty-shell-integration.fish')
+        script = """
+function check
+    set -gx KITTY_FISH_XDG_DATA_DIR /kitty
+    set -l before (count $XDG_DATA_DIRS)
+    source $argv[1]
+    set -q KITTY_FISH_XDG_DATA_DIR; and echo leaked
+    echo $before (count $XDG_DATA_DIRS) (sh -c 'echo "${XDG_DATA_DIRS-unset}"')
+end
+check $argv[1]
+set -gx --path XDG_DATA_DIRS "/kitty:/a b:/c"; check $argv[1]
+set -gx --unpath XDG_DATA_DIRS "/kitty:/a b:/c"; check $argv[1]
+set -gx --path XDG_DATA_DIRS "/a b:/c"; check $argv[1]
+set -gx --unpath XDG_DATA_DIRS "/a b:/c"; check $argv[1]
+set -gx XDG_DATA_DIRS /kitty; check $argv[1]
+"""
+        env = basic_shell_env(os.path.expanduser('~')) | {'XDG_DATA_DIRS': '/kitty:/a b:/c'}
+        cp = subprocess.run(['fish', '--no-config', '-c', script, src], env=env, capture_output=True, text=True)
+        self.ae(cp.stderr, '')
+        inherited, *lines = cp.stdout.splitlines()
+        # inherited variables are path variables only in fish >= 4.10
+        self.assertIn(inherited, ('3 2 /a b:/c', '1 1 /a b:/c'))
+        self.ae(lines, ['3 2 /a b:/c', '1 1 /a b:/c', '2 2 /a b:/c', '1 1 /a b:/c', '1 0 unset'])
 
     def test_run0_wrapper(self):
         if self.with_kitten:
@@ -459,6 +547,11 @@ RPS1="{rps1}"
             pty.wait_till(lambda: 'ab' in pty.screen_contents())
             self.assertTrue(pty.screen.last_reported_cwd.decode().endswith(self.home_dir))
             self.assertIn('%s^G%s', pty.screen_contents())
+            q = os.path.join(self.home_dir, r'cwd-back\aslash-\x41')
+            os.mkdir(q)
+            pty.send_cmd_to_child(f"cd '{q}'")
+            pty.wait_till(lambda: pty.screen.last_reported_cwd.decode().endswith(q))
+            self.assert_command(pty)
             q = os.path.join(self.home_dir, 'testing-cwd-notification-🐱')
             os.mkdir(q)
             pty.send_cmd_to_child(f'cd {q}')
@@ -521,6 +614,12 @@ function _set_status_prompt; function fish_prompt; echo -n "$pipestatus $status 
             os.mkdir(q)
             pty.send_cmd_to_child(f'cd {q}')
             # self.assert_command(pty)
+            pty.wait_till(lambda: pty.screen.last_reported_cwd.decode().endswith(q))
+            pty.send_cmd_to_child('cd -')
+            pty.wait_till(lambda: pty.screen.last_reported_cwd.decode().endswith(self.home_dir))
+            q = os.path.join(self.home_dir, r'cwd-back\aslash-\x41')
+            os.mkdir(q)
+            pty.send_cmd_to_child(f"cd '{q}'")
             pty.wait_till(lambda: pty.screen.last_reported_cwd.decode().endswith(q))
             pty.send_cmd_to_child('cd -')
             pty.wait_till(lambda: pty.screen.last_reported_cwd.decode().endswith(self.home_dir))
@@ -653,6 +752,14 @@ PS1="{ps1}"
             os.mkdir(q)
             pty.send_cmd_to_child(f'cd {q}')
             pty.wait_till(lambda: pty.screen.last_reported_cwd.decode().endswith(q))
+            q = os.path.join(self.home_dir, r'cwd-back\aslash-\x41')
+            os.mkdir(q)
+            pty.send_cmd_to_child(f"cd '{q}'")
+            pty.wait_till(lambda: pty.screen.last_reported_cwd.decode().endswith(q))
+            # a program that reports its own cwd, such as ssh
+            pty.send_cmd_to_child(r"printf '\e]7;file://remote/srv\a'")
+            pty.wait_till(lambda: pty.screen_contents().count(ps1) == 6)
+            self.assertTrue(pty.screen.last_reported_cwd.decode().endswith(q))
 
         for ps1 in (
             'line1\\nline\\2\\prompt> ',

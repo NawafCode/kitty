@@ -88,7 +88,7 @@ func TestLineBufUsedCells(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := NewParser(s)
+	p := new_test_parser(s)
 	check := func(y, expected uint) {
 		t.Helper()
 		if q := s.linebuf.used_cells(y); q != expected {
@@ -193,5 +193,36 @@ func TestUnlimitedScrollback(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(columns)
+	}
+}
+
+// At least the specified cells are copied, and nothing is written outside the line, whatever its alignment
+func TestCopyCellsToHistory(t *testing.T) {
+	const padding = 8
+	marker := Cell{Ch: 1, W1: 2, W2: 3}
+	src := make([]Cell, 40+padding)
+	for i := range src {
+		src[i] = Cell{Ch: Ch(100 + i), W1: CellWord1(200 + i), W2: CellWord2(300 + i)}
+	}
+	buf := make([]Cell, len(src)+2*padding)
+	for offset := range padding {
+		for width := range 40 {
+			for num := range width + 1 {
+				for i := range buf {
+					buf[i] = marker
+				}
+				from, start := src[offset/2:offset/2+width], padding+offset
+				copy_cells_to_history(buf[start:start+width], from, uint(num))
+				finish_history_writes()
+				for i, c := range buf {
+					x := i - start
+					in_line := 0 <= x && x < width
+					// the cells of the line from num on can also be copied, even partially, as they are blank in actual use
+					if (in_line && x < num && c != from[x]) || (!in_line && c != marker) {
+						t.Fatalf("offset: %d width: %d num: %d: wrong cell at %d: %v", offset, width, num, x, c)
+					}
+				}
+			}
+		}
 	}
 }

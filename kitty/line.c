@@ -450,18 +450,65 @@ is_pos_ok_for_url(Line *self, index_type x, bool in_hostname, index_type last_ho
     return is_url_lc(lc);
 }
 
+static char_type
+url_sentinel_opener(char_type sentinel) {
+    switch (sentinel) {
+        case ')': return '(';
+        case ']': return '[';
+        case '}': return '{';
+        case '>': return '<';
+        default: return 0;
+    }
+}
+
+// Whether the cell at n ends a URL that is enclosed in brackets. A closing bracket
+// ends it only when it balances the bracket before the URL, so that URLs that
+// contain brackets themselves, such as (https://en.wikipedia.org/wiki/Foo_(bar)),
+// are not cut short. bracket_depth counts the brackets opened inside the URL and
+// is updated for the cell, so this must be called exactly once per cell, in order.
+static bool
+is_url_sentinel(Line *self, index_type n, char_type sentinel, unsigned *bracket_depth) {
+    if (!sentinel) return false;
+    const char_type opener = url_sentinel_opener(sentinel);
+    if (opener && cell_is_char(self->cpu_cells + n, opener)) {
+        (*bracket_depth)++;
+        return false;
+    }
+    if (!cell_is_char(self->cpu_cells + n, sentinel)) return false;
+    if (opener && *bracket_depth) {
+        (*bracket_depth)--;
+        return false;
+    }
+    return true;
+}
+
+bool
+url_bracket_depth(Line *self, index_type start, index_type end, char_type sentinel, unsigned *bracket_depth) {
+    // Set bracket_depth to the number of brackets opened and not yet closed in
+    // the cells [start, end) of a URL. Returns false if the URL ends before end,
+    // at a sentinel that is not part of it.
+    *bracket_depth = 0;
+    if (!sentinel) return true;
+    for (index_type n = start; n < end && n < self->xnum; n = next_char_pos(self, n, 1)) {
+        if (is_url_sentinel(self, n, sentinel, bracket_depth)) return false;
+    }
+    return true;
+}
+
 index_type
 line_url_end_at(
     Line *self,
     index_type x,
     bool check_short,
     char_type sentinel,
+    unsigned *bracket_depth,
     bool next_line_starts_with_url_chars,
     bool in_hostname,
     index_type last_hostname_char_pos,
     ListOfChars *lc) {
     index_type ans = x;
-#define is_not_ok(n) ((sentinel && cell_is_char(self->cpu_cells + n, sentinel)) || !is_pos_ok_for_url(self, n, in_hostname, last_hostname_char_pos, lc))
+    unsigned depth = bracket_depth ? *bracket_depth : 0;
+#define is_not_ok(n) (is_url_sentinel(self, n, sentinel, &depth) || !is_pos_ok_for_url(self, n, in_hostname, last_hostname_char_pos, lc))
     if (x >= self->xnum || (check_short && self->xnum <= MIN_URL_LEN + 3) || is_not_ok(x)) return 0;
     index_type n = ans;
     while ((n = next_char_pos(self, ans, 1)) < self->xnum) {
@@ -476,6 +523,7 @@ line_url_end_at(
             ans = n;
         }
     }
+    if (bracket_depth) *bracket_depth = depth;
     return ans;
 }
 
@@ -529,7 +577,7 @@ url_end_at(Line *self, PyObject *args) {
     int next_line_starts_with_url_chars = 0;
     if (!PyArg_ParseTuple(args, "I|Ip", &x, &sentinel, &next_line_starts_with_url_chars)) return NULL;
     RAII_ListOfChars(lc);
-    return PyLong_FromUnsignedLong((unsigned long)line_url_end_at(self, x, true, sentinel, next_line_starts_with_url_chars, false, self->xnum, &lc));
+    return PyLong_FromUnsignedLong((unsigned long)line_url_end_at(self, x, true, sentinel, NULL, next_line_starts_with_url_chars, false, self->xnum, &lc));
 }
 
 // }}}
@@ -586,6 +634,33 @@ cell_as_utf8_for_fallback(const ListOfChars *lc, char *buf, size_t sz) {
     return n;
 }
 
+index_type
+cells_of_tab_from_lines_above(const Line *self, neighbour_row_func *neighbour_row, void *neighbour_row_ctx, int *dy, index_type *tab_x) {
+    // The number of cells at the start of the line covered by a tab, at tab_x in the row dy below, that a resize wrapped.
+    // Wider tabs are not looked for, as doing that for every row of a long line of spaces takes quadratic time
+    enum { MAX_TAB_CELLS = 512 };
+    if (!cell_is_tab_filler(self->cpu_cells)) return 0;
+    index_type num_spaces = 0;
+    const CPUCell *above;
+    for (*dy = -1; num_spaces < MAX_TAB_CELLS && neighbour_row(neighbour_row_ctx, *dy, &above) && above && above[self->xnum - 1].next_char_was_wrapped;
+         (*dy)--) {
+        index_type x = self->xnum;
+        while (x && cell_is_tab_filler(above + x - 1)) x--;
+        num_spaces += self->xnum - x;
+        if (!x) continue;
+        const CPUCell *c = above + x - 1;
+        if (!c->ch_is_idx || c->is_multicell) return 0;
+        RAII_ListOfChars(lc);
+        text_in_cell(c, self->text_cache, &lc);
+        if (lc.count < 2 || lc.chars[0] != '\t' || lc.chars[1] <= num_spaces) return 0;
+        *tab_x = x - 1;
+        const index_type limit = MIN(self->xnum, lc.chars[1] - num_spaces);
+        for (x = 1; x < limit && cell_is_tab_filler(self->cpu_cells + x); x++);
+        return x;
+    }
+    return 0;
+}
+
 bool
 unicode_in_range(
     const Line *self,
@@ -637,7 +712,7 @@ unicode_in_range(
         if (lc.chars[0] == '\t') {
             buf->len++;
             unsigned num_cells_to_skip_for_tab = lc.count > 1 ? lc.chars[1] : 0;
-            while (num_cells_to_skip_for_tab && i + 1 < limit && cell_is_char(self->cpu_cells + i + 1, ' ')) {
+            while (num_cells_to_skip_for_tab && i + 1 < limit && cell_is_tab_filler(self->cpu_cells + i + 1)) {
                 i++;
                 num_cells_to_skip_for_tab--;
             }
@@ -649,20 +724,8 @@ unicode_in_range(
 
 PyObject *
 line_as_unicode(Line *self, bool skip_zero_cells, ANSIBuf *buf) {
-    return line_as_unicode_with_rows(self, skip_zero_cells, true, NULL, NULL, buf);
-}
-
-PyObject *
-line_as_unicode_with_rows(
-    Line *self,
-    bool skip_zero_cells,
-    bool skip_multiline_non_zero_lines,
-    bool (*neighbour_row)(void *ctx, int dy, const CPUCell **cells),
-    void *neighbour_row_ctx,
-    ANSIBuf *buf) {
     size_t before = buf->len;
-    if (!unicode_in_range(self, 0, xlimit_for_line(self), true, false, skip_zero_cells, skip_multiline_non_zero_lines, neighbour_row, neighbour_row_ctx, buf))
-        return PyErr_NoMemory();
+    if (!unicode_in_range(self, 0, xlimit_for_line(self), true, false, skip_zero_cells, true, NULL, NULL, buf)) return PyErr_NoMemory();
     PyObject *ans = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, buf->buf + before, buf->len - before);
     buf->len = before;
     return ans;
@@ -929,7 +992,7 @@ line_as_ansi(Line *self, ANSILineState *s, index_type start_at, index_type stop_
 
         index_type num_cells_to_skip_for_tab = text_in_cell_ansi(s, self, s->pos, skip_multiline_non_zero_lines);
         const CPUCell *next = self->cpu_cells + s->pos + 1;
-        while (num_cells_to_skip_for_tab && s->pos + 1 < s->limit && cell_is_char(next, ' ')) {
+        while (num_cells_to_skip_for_tab && s->pos + 1 < s->limit && cell_is_tab_filler(next)) {
             num_cells_to_skip_for_tab--;
             s->pos++;
             next++;
@@ -995,7 +1058,7 @@ width(Line *self, PyObject *val) {
         return NULL;
     }
     const CPUCell *c = self->cpu_cells + x;
-    if (!cell_has_text(c)) return 0;
+    if (!cell_has_text(c)) return PyLong_FromUnsignedLong(0);
     unsigned long ans = 1;
     if (c->is_multicell) ans = c->x || c->y ? 0 : c->width;
     return PyLong_FromUnsignedLong(ans);
@@ -1335,7 +1398,7 @@ apply_mark(Line *line, const uint16_t mark, index_type *cell_pos, unsigned int *
     if (lc.chars[0]) {
         if (lc.chars[0] == '\t') {
             unsigned num_cells_to_skip_for_tab = lc.count > 1 ? lc.chars[1] : 0;
-            while (num_cells_to_skip_for_tab && x + 1 < line->xnum && cell_is_char(line->cpu_cells + x + 1, ' ')) {
+            while (num_cells_to_skip_for_tab && x + 1 < line->xnum && cell_is_tab_filler(line->cpu_cells + x + 1)) {
                 x++;
                 num_cells_to_skip_for_tab--;
                 MARK;
@@ -1465,6 +1528,8 @@ as_text_generic(
     // before any line is got, as the lines may be views that reading the lines above changes
     if (as_ansi && bidi_above && lines) ansi_bidi_continue(&s, bidi_above(container), continues_previous || continues_previous_arg);
     bool need_newline = false, last_continued = false;
+    int tab_dy;
+    index_type tab_x;
     for (index_type y = 0; y < lines; y++) {
         Line *line = get_line(container, y);
         if (!line) {
@@ -1472,6 +1537,7 @@ as_text_generic(
             break;
         }
         if (need_newline) APPEND(nl);
+        const bool continues = y > 0 || continues_previous || continues_previous_arg;
         ansibuf->len = 0;
         if (as_ansi) {
             // less has a bug where it resets colors when it sees a \r, so work
@@ -1503,16 +1569,24 @@ as_text_generic(
                         (!generic_neighbour_row(&neighbours, -2, &above2) || (above2 && continues_multicell_char(above2 + line->xnum - 1, last, last->y - 1u)));
                 }
             }
+            const index_type tab_cells =
+                continues && !s.num_placements ? cells_of_tab_from_lines_above(line, generic_neighbour_row, &neighbours, &tab_dy, &tab_x) : 0;
             // The rows above the first line are written before it only when the output continues theirs
-            line_as_ansi(line, &s, 0, line->xnum, 0, y > 0 || continues_previous || continues_previous_arg);
+            line_as_ansi(line, &s, tab_cells, line->xnum, 0, continues);
             // the paragraph is cut by the end of the lines unless the output below continues it
             ansi_bidi_row_end(&s, line->cpu_cells[line->xnum - 1].next_char_was_wrapped && (y + 1 < lines || continued_by_next));
             t = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, ansibuf->buf, ansibuf->len);
             if (t && ansibuf->len > 0) APPEND(sgr_reset);
         } else {
             neighbours.y = (int)y;
+            index_type limit = xlimit_for_line(line);
+            const CPUCell *below;
+            if (limit < line->xnum && line->cpu_cells[line->xnum - 1].next_char_was_wrapped && generic_neighbour_row(&neighbours, 1, &below))
+                limit = limit_of_wrapped_line(line, limit, below);
             // As for ANSI text, the rows above the first line are written before it only when the output continues theirs
-            t = line_as_unicode_with_rows(line, false, y > 0 || continues_previous || continues_previous_arg, generic_neighbour_row, &neighbours, ansibuf);
+            const index_type tab_cells = continues ? cells_of_tab_from_lines_above(line, generic_neighbour_row, &neighbours, &tab_dy, &tab_x) : 0;
+            if (!unicode_in_range(line, tab_cells, limit, true, false, false, continues, generic_neighbour_row, &neighbours, ansibuf)) return PyErr_NoMemory();
+            t = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, ansibuf->buf, ansibuf->len);
         }
         APPEND_AND_DECREF(t);
         if (insert_wrap_markers) APPEND(cr);

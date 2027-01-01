@@ -21,6 +21,7 @@ NULL_COLOR_VALUE: int
 # the window, such as from the ssh kitten
 COLOR_LAYER_OVERRIDE: int
 COLOR_LAYER_GLOBAL: int
+COLOR_LAYER_DOMAIN: int
 COLOR_LAYER_WINDOW: int
 COLOR_LAYER_SESSION: int
 DEVELOP_ROOT: str
@@ -589,6 +590,7 @@ def set_os_window_chrome(os_window_id: int) -> bool:
 
 def set_borders_rects(os_window_id: int, tab_id: int, rects: list[Border]) -> None: ...
 def set_floating_windows(os_window_id: int, tab_id: int, floats: Sequence[tuple[int, float]], modal_window_id: int = 0) -> None: ...
+def simulate_frame_skips(refreshes: bytes) -> list[int]: ...
 def simulate_cursor_trail_tab_switch(before: Screen, after: Screen, column: int) -> tuple[bool, bool, bool]: ...
 def test_sort_windows_by_stacking_order(windows: Sequence[tuple[int, int]], active_window: int) -> tuple[tuple[int, ...], int]: ...
 def test_window_under_mouse(
@@ -655,6 +657,7 @@ def create_os_window(
 ) -> int:
     pass
 
+def show_window_banner(os_window_id: int, tab_id: int, window_id: int, text: str, duration: float) -> None: ...
 def update_window_title(os_window_id: int, tab_id: int, window_id: int, title: str) -> None:
     pass
 
@@ -671,6 +674,9 @@ def get_options() -> Options:
     pass
 
 def glfw_primary_monitor_size() -> tuple[int, int]:
+    pass
+
+def glfw_get_monitor_geometry() -> tuple[tuple[int, int, int, int], ...]:
     pass
 
 def glfw_get_monitor_workarea() -> tuple[tuple[int, int, int, int], ...]:
@@ -710,6 +716,19 @@ def toggle_maximized(os_window_id: int = 0) -> bool:
 def toggle_fullscreen(os_window_id: int = 0) -> bool:
     pass
 
+class StdinStreamHandle:
+    # A pipe to the STDIN of a child written to by a thread, see stdin_stream_start()
+    ...
+
+# Write data to fd, and the data given to stdin_stream_write(), from a thread,
+# until stdin_stream_close() is called. Writing stops, closing fd, when the
+# reader is gone or more than max_pending bytes are waiting to be written,
+# stdin_stream_write() then returns why, None while writing goes on: closed
+# when the stream was closed or the reader is gone, too much pending or out of
+# memory.
+def stdin_stream_start(fd: int, data: bytes, max_pending: int) -> StdinStreamHandle: ...
+def stdin_stream_write(handle: StdinStreamHandle, data: bytes) -> Literal['closed', 'too much pending', 'out of memory'] | None: ...
+def stdin_stream_close(handle: StdinStreamHandle) -> None: ...
 def thread_write(fd: int, data: bytes) -> None:
     pass
 
@@ -1166,9 +1185,11 @@ def get_fallback_font(text: str, bold: bool, italic: bool) -> Any:
     pass
 
 def create_test_font_group(sz: float, dpix: float, dpiy: float) -> tuple[int, int, int]: ...
+def strip_kitty_ansi(text: str) -> str:
+    pass
 
 class HistoryBuf:
-    def pagerhist_as_text(self, upto_output_start: bool = False) -> str:
+    def pagerhist_as_text(self, upto_output_start: bool = False, strip_escape_codes: bool = False, strip_wrap_markers: bool = False) -> str:
         pass
 
     def pagerhist_as_bytes(self) -> bytes:
@@ -1216,10 +1237,14 @@ class ImageLayer(TypedDict):
     # shifted with and clipped to, zero if none
     smooth_scroll_region: int
 
+class GraphicsManager:
+    image_count: int
+
 class Screen:
     color_profile: ColorProfile
     columns: int
     lines: int
+    write_buf_used: int
     focus_tracking_enabled: bool
     historybuf: HistoryBuf
     linebuf: LineBuf
@@ -1230,6 +1255,8 @@ class Screen:
     color_preference_notification: bool
     cursor_visible: bool
     scrolled_by: int
+    is_dirty: bool
+    sgr_blink_was_used: bool
     pixel_scroll_offset_y: int
     command_running: bool
     command_started_at: int
@@ -1257,6 +1284,7 @@ class Screen:
     ):
         pass
 
+    def set_image_command_token(self, token: str) -> None: ...
     def test_create_write_buffer(self) -> memoryview: ...
     def test_commit_write_buffer(self, inp: memoryview, output: memoryview) -> int: ...
     def test_parse_written_data(self, dump_callback: None = None) -> None: ...
@@ -1306,6 +1334,9 @@ class Screen:
     def visual_line(self, num: int) -> Line:
         pass
 
+    def cursor_position(self, line: int, column: int) -> None: ...
+    def linefeed(self) -> None: ...
+    def carriage_return(self) -> None: ...
     def draw(self, text: str) -> None:
         pass
 
@@ -1328,6 +1359,9 @@ class Screen:
         pass
 
     def resize(self, width: int, height: int) -> None:
+        pass
+
+    def send_large_reply_to_child(self, code: int, payloads: list[bytes]) -> bool:
         pass
 
     def send_escape_code_to_child(self, code: int, text: Union[str, bytes, Tuple[Union[str, bytes], ...]]) -> bool:
@@ -1439,6 +1473,11 @@ class Screen:
         # The args after which are those of as_text()
         pass
 
+    def cmd_output_range(self, which: int) -> tuple[int, int] | None:
+        # The first row of the output of the type, negative in the history, and
+        # the number of its rows
+        pass
+
     def cmd_output_is_latest(self, which: int) -> bool:
         # Whether the output of the type is that of the last command run, with
         # no output of another command after it
@@ -1479,7 +1518,20 @@ class Screen:
     def change_pointer_shape(self, op: str, name: str) -> None: ...
     def bell(self) -> None: ...
     def pause_rendering(self, pause: bool = True, for_how_long_in_ms: int = 100) -> bool: ...
-    def copy_images_for_pager(self, src: 'Screen') -> None: ...
+    def copy_images_for_pager(self, src: 'Screen', only_new: bool = False) -> None: ...
+    def add_image_for_kitten(self, image_id: int, width: int, height: int, rgba: bytes, /) -> None: ...
+    def images_for_pager(self) -> 'GraphicsManager': ...
+    def use_pager_images(self, images: 'GraphicsManager') -> None: ...
+    # Live readers of the lines added to the history, for a live scrollback
+    # pager. The lines added after skip more are given to the reader as ANSI
+    # text with wrap markers, read returns None when there is no such reader,
+    # otherwise the text, which ends with no hyperlink open, and the number of
+    # rows at the top of the screen that the reader is not to be given, as it
+    # was given them, they were taken back from the history, or it skips them.
+    def live_history_subscribe(self, skip: int = 0) -> int: ...
+    def live_history_read(self, reader_id: int, with_placements: bool = False) -> tuple[bytes, int] | None: ...
+    def wake_live_readers(self) -> None: ...
+    def live_history_unsubscribe(self, reader_id: int) -> None: ...
     def receive_images_for_pager(self) -> bool: ...
     def grant_image_read_token(self, token: str | bytes) -> None: ...
     def pager_virtual_placements(self) -> str: ...
@@ -1512,6 +1564,10 @@ class Screen:
 def set_tab_bar_render_data(os_window_id: int, screen: Screen, left: int, top: int, right: int, bottom: int) -> None:
     pass
 
+def set_key_hint_render_data(os_window_id: int, screen: Screen | None, left: int = 0, top: int = 0) -> bool: ...
+def test_key_hint_geometry(
+    screen: Screen, viewport_width: int, viewport_height: int, focused: bool, has_modal_popup: bool, left: int, top: int, /
+) -> tuple[int, int, int, int] | None: ...
 def set_window_title_bar_render_data(os_window_id: int, tab_id: int, window_id: int, screen: Screen, left: int, top: int, right: int, bottom: int) -> None:
     pass
 
@@ -1532,7 +1588,11 @@ def set_window_render_data(
     cp_top: int,
     cp_right: int,
     cp_bottom: int,
+    allow_crop: bool = False,
 ) -> None:
+    pass
+
+def test_update_crop(screen: Screen, columns: int, lines: int, steps: tuple[tuple[int, int, bool, int], ...]) -> tuple[tuple[int, int], ...]:
     pass
 
 def truncate_point_for_length(text: str, num_cells: int, start_pos: int = 0) -> int:
@@ -1560,10 +1620,16 @@ class ChildMonitor:
     def resize_pty(self, window_id: int, rows: int, cols: int, x_pixels: int, y_pixels: int) -> None:
         pass
 
+    def needs_write_reply(self, child_id: int, data: bytes) -> bool:
+        pass
+
     def needs_write(self, child_id: int, data: bytes | memoryview) -> bool:
         pass
 
     def set_iutf8_winid(self, win_id: int, on: bool) -> bool:
+        pass
+
+    def num_of_free_child_slots(self) -> int:
         pass
 
     def add_child(self, id: int, pid: int, fd: int, screen: Screen) -> None:
@@ -1578,7 +1644,7 @@ class ChildMonitor:
     def shutdown_monitor(self) -> None:
         pass
 
-    def inject_peer(self, fd: int) -> int: ...
+    def inject_peer(self, fd: int, is_domain: bool = False) -> int: ...
     def fail_next_accepts(self, n: int) -> int: ...
     def set_wakeup_fd(self, fd: int) -> None: ...
     def parse_input_once(self) -> bool: ...
@@ -1714,6 +1780,11 @@ def get_click_interval() -> float:
 def glfw_get_keyboard_repeat_interval() -> float:
     pass
 
+# Both return False if the connection is already closed. When fd is specified it
+# is sent with the message, and closed, even on failure.
+def send_message_to_domain(peer_id: int, data: bytes | memoryview, fd: int = -1) -> bool: ...
+def close_connection_to_domain(peer_id: int) -> bool: ...
+def peer_uid(fd: int) -> int: ...
 def send_data_to_peer(peer_id: int, data: Union[str, bytes], is_async_response: bool = False) -> None:
     pass
 
@@ -1757,10 +1828,14 @@ class Secret:
 def random_secret(length: int = 32) -> Secret:
     pass
 
+class CryptoError(Exception):
+    pass
+
 class EllipticCurveKey:
     def __init__(
         self,
         algorithm: int = 0,  # X25519
+        private_key: bytes = b'',  # generated if not specified
     ):
         pass
 
@@ -1791,6 +1866,7 @@ class AES256GCMDecrypt:
     def add_data_to_be_decrypted(self, data: bytes, finished: bool = False) -> bytes: ...
 
 class Shlex:
+    word_start: int
     def __init__(self, src: str, allow_ansi_quoted_strings: bool = False): ...
     def next_word(self) -> Tuple[int, str]: ...
     def __next__(self) -> str: ...
@@ -1822,7 +1898,7 @@ def get_clipboard_mime(ct: int, mime: Optional[str], callback: Callable[[bytes],
 def run_with_activation_token(func: Callable[[str], None], os_window_id: int = 0) -> bool: ...
 def toggle_os_window_visibility(os_window_id: int, visible: bool | Literal[-1] = -1, move_to_active_screen: bool = False) -> bool: ...
 def parse_cli_from_spec(
-    args: list[str], names_map: dict[str, OptionDefinition], defval_map: dict[str, Any]
+    args: list[str], names_map: dict[str, OptionDefinition], defval_map: dict[str, Any], interspersed_args: bool = False
 ) -> tuple[dict[str, tuple[Any, bool]], list[str]]: ...
 def layer_shell_config_for_os_window(os_window_id: int) -> dict[str, Any] | None: ...
 def set_layer_shell_config(os_window_id: int, cfg: LayerShellConfig) -> bool: ...
@@ -1838,6 +1914,7 @@ def base64_decode_into(src: Union[str, ReadableBuffer], output: WriteableBuffer)
 def cocoa_recreate_global_menu() -> None: ...
 def cocoa_clear_global_shortcuts() -> None: ...
 def cocoa_get_machine_id() -> str: ...
+def read_sysctl(name: str) -> bytes: ...  # macOS and FreeBSD only
 def is_layer_shell_supported() -> bool: ...
 def os_window_focus_counters() -> Dict[int, int]: ...
 def find_in_memoryview(buf: Union[bytes, memoryview, bytearray], chr: int) -> int: ...
@@ -1914,6 +1991,15 @@ def get_window_being_dragged() -> tuple[int, bool, float, float]: ...
 def request_callback_with_thumbnail(
     callback: str, os_window_id: int, window_id: int = 0, include_tab_bar: bool = False, scale: float = 0.25, max_width: int = 480, no_scaling: bool = False
 ) -> None: ...
+def capture_offscreen(
+    os_window_id: int,
+    tab_id: int,
+    window_id: int = 0,
+    max_width: int = 0,
+    max_height: int = 0,
+    skip_window_id: int = 0,
+    os_window_dock_ids: tuple[int, ...] = (),
+) -> tuple[bytes, int, int] | None: ...
 def png_from_32bit_rgba_data(data: bytes, width: int, height: int, flip_vertically: bool = False) -> bytes: ...
 def set_uint_at_address(address: int, value: int) -> None: ...
 

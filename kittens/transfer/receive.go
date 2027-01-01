@@ -584,6 +584,9 @@ func (self *receive_progress_tracker) file_written(af *remote_file, amt int64, i
 
 }
 
+// path is empty when it is the spec itself that failed
+type failed_spec struct{ path, status string }
+
 type manager struct {
 	request_id              string
 	file_id_counter         uint64
@@ -592,7 +595,7 @@ type manager struct {
 	dest                    string
 	bypass                  string
 	use_rsync               bool
-	failed_specs            map[int]string
+	failed_specs            map[int]failed_spec
 	spec_counts             map[int]int
 	remote_home             string
 	prefix, suffix          string
@@ -733,6 +736,8 @@ func (self *handler) abort_with_error(err error, delay ...time.Duration) {
 	}
 	self.lp.Println(`Waiting to ensure terminal cancels transfer, will quit in no more than`, d)
 	self.progress_drawn = false
+	// Dont request any more files
+	self.transmit_iterator = nil
 	self.manager.send(FileTransmissionCommand{Action: Action_cancel}, self.lp.QueueWriteString)
 	self.manager.state = state_canceled
 	_, _ = self.lp.AddTimer(d, false, self.do_error_quit)
@@ -888,6 +893,41 @@ func (self *manager) finalize_transfer() (err error) {
 	return
 }
 
+// terminal_failure is a failure reported by the terminal while transferring
+// data. The terminal discards the transfer before reporting it, so there is
+// nothing to cancel.
+type terminal_failure struct{ msg string }
+
+func (self *terminal_failure) Error() string { return self.msg }
+
+func describe_status(status string) string {
+	code, _, _ := strings.Cut(status, `:`)
+	switch code {
+	case `ENOENT`:
+		return `File not found`
+	case `EACCES`, `EPERM`:
+		return `Permission denied`
+	}
+	return status
+}
+
+func (self *manager) failure_from_terminal(ftc *FileTransmissionCommand) error {
+	msg := describe_status(ftc.Status)
+	if f, found := self.files_to_be_transferred[ftc.File_id]; found {
+		msg = fmt.Sprintf(`Failed to receive %s: %s`, f.display_name, msg)
+	}
+	total := 0
+	for _, f := range self.files {
+		if f.ftype != FileType_directory && f.ftype != FileType_link {
+			total++
+		}
+	}
+	if received := total - len(self.files_to_be_transferred); received > 0 {
+		msg += fmt.Sprintf("\nThe transfer is incomplete, only %d of %d files were received", received, total)
+	}
+	return &terminal_failure{msg}
+}
+
 func (self *manager) on_file_transfer_response(ftc *FileTransmissionCommand) (err error) {
 	switch self.state {
 	case state_waiting_for_permission:
@@ -911,7 +951,7 @@ func (self *manager) on_file_transfer_response(ftc *FileTransmissionCommand) (er
 				if fid < 0 || fid >= len(self.spec) {
 					return fmt.Errorf(`Unexpected response from terminal (out-of-range file_id): %s`, ftc.String())
 				}
-				self.failed_specs[fid] = ftc.Status
+				self.failed_specs[fid] = failed_spec{path: ftc.Name, status: ftc.Status}
 			} else {
 				if ftc.Status == `OK` {
 					self.state = state_transferring
@@ -939,6 +979,9 @@ func (self *manager) on_file_transfer_response(ftc *FileTransmissionCommand) (er
 			return fmt.Errorf(`Unexpected response from terminal (invalid action): %s`, ftc.String())
 		}
 	case state_transferring:
+		if ftc.Action == Action_status && ftc.Status != `OK` {
+			return self.failure_from_terminal(ftc)
+		}
 		if ftc.Action == Action_data || ftc.Action == Action_end_data {
 			f, found := self.files_to_be_transferred[ftc.File_id]
 			if !found {
@@ -1054,7 +1097,8 @@ func files_for_receive(opts *Options, dest string, files []*remote_file, remote_
 				spec_paths[i] = filepath.Join("~", b)
 			}
 		}
-		for spec_id, files_for_spec := range spec_map {
+		for spec_id := range specs {
+			files_for_spec := spec_map[spec_id]
 			spec := spec_paths[spec_id]
 			tree := make_tree(files_for_spec, filepath.Dir(expand_home(spec)))
 			if err = walk_tree(tree, func(x *tree_node) error {
@@ -1070,7 +1114,8 @@ func files_for_receive(opts *Options, dest string, files []*remote_file, remote_
 			number_of_source_files += len(x)
 		}
 		dest_is_dir := strings.HasSuffix(dest, "/") || number_of_source_files > 1 || isdir(dest)
-		for _, files_for_spec := range spec_map {
+		for spec_id := range specs {
+			files_for_spec := spec_map[spec_id]
 			if dest_is_dir {
 				dest_path := filepath.Join(dest, filepath.Base(files_for_spec[0].remote_path))
 				tree := make_tree(files_for_spec, filepath.Dir(expand_home(dest_path)))
@@ -1211,18 +1256,24 @@ func (self *handler) on_file_transfer_response(ftc *FileTransmissionCommand) (er
 			// terminal will not respond to cancel request
 			return fmt.Errorf("Permission denied by user")
 		}
+		var failure *terminal_failure
+		if errors.As(merr, &failure) {
+			self.print_err(failure)
+			self.lp.Quit(1)
+			return
+		}
 		self.abort_with_error(merr)
 		return
 	}
 	if !transfer_started && self.manager.state == state_transferring {
 		if len(self.manager.failed_specs) > 0 {
 			self.print_err(fmt.Errorf(`Failed to process some sources:`))
-			for spec_id, msg := range self.manager.failed_specs {
-				spec := self.manager.spec[spec_id]
-				if strings.HasPrefix(msg, `ENOENT:`) {
-					msg = `File not found`
+			for spec_id, failure := range self.manager.failed_specs {
+				path := failure.path
+				if path == "" {
+					path = self.manager.spec[spec_id]
 				}
-				self.lp.Println(fmt.Sprintf(`  %s: %s`, utils.SanitizeName(spec), utils.SanitizeText(msg)))
+				self.lp.Println(fmt.Sprintf(`  %s: %s`, utils.SanitizeName(path), utils.SanitizeText(describe_status(failure.status))))
 			}
 			self.abort_with_error(nil)
 			return
@@ -1439,7 +1490,7 @@ func receive_loop(opts *Options, spec []string, dest string) (err error, rc int)
 		ctx: markup.New(true),
 		manager: manager{
 			request_id: random_id(), spec: spec, dest: dest, bypass: opts.PermissionsBypass, use_rsync: opts.TransmitDeltas,
-			failed_specs: make(map[int]string, len(spec)), spec_counts: make(map[int]int, len(spec)),
+			failed_specs: make(map[int]failed_spec, len(spec)), spec_counts: make(map[int]int, len(spec)),
 			suffix: "\x1b\\", cli_opts: opts, files_to_be_transferred: make(map[string]*remote_file),
 		},
 	}
@@ -1460,7 +1511,18 @@ func receive_loop(opts *Options, spec []string, dest string) (err error, rc int)
 		return "", nil
 	}
 
+	close_files := func() {
+		for _, f := range handler.manager.files {
+			f.close()
+		}
+	}
+
 	lp.OnFinalize = func() string {
+		if lp.DeathSignalName() != "" {
+			// Remove the temporary files, as deferred functions are not run
+			// when killed. Done here as signals are still handled at this point.
+			close_files()
+		}
 		lp.SetCursorVisible(true)
 		return ""
 	}
@@ -1494,11 +1556,7 @@ func receive_loop(opts *Options, spec []string, dest string) (err error, rc int)
 	}
 
 	err = lp.Run()
-	defer func() {
-		for _, f := range handler.manager.files {
-			f.close()
-		}
-	}()
+	defer close_files()
 
 	if err != nil {
 		return err, 1

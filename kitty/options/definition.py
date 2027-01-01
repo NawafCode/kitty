@@ -6,7 +6,6 @@
 import string
 
 from kitty.conf.types import Action, Definition
-from kitty.constants import website_url
 from kitty.options.utils import pointer_shape_names
 
 definition = Definition(
@@ -1795,8 +1794,11 @@ opt(
     'yes',
     option_type='to_bool',
     long_text="""
-If enabled, the :term:`OS Window <os_window>` size and maximize state will be remembered so that
-new instances of kitty will have the same size as the previous instance.
+If enabled, the :term:`OS Window <os_window>` size and whether it was maximized or
+fullscreen will be remembered so that new instances of kitty will have the same
+size as the previous instance. Being maximized or fullscreen is also restored when
+a new OS Window is created in a running kitty instance that has no other OS
+Windows, for example, by clicking the kitty dock icon on macOS.
 If disabled, the :term:`OS Window <os_window>` will initially have size
 configured by initial_window_width/height, in pixels. You can use a suffix of
 "c" on the width/height values to have them interpreted as number of cells
@@ -1824,6 +1826,9 @@ opt(
     long_text="""
 If enabled, the :term:`OS Window <os_window>` position will be remembered so that
 new instances of kitty will have the same position as the previous instance.
+It is also used when a new OS Window is created in a running kitty instance
+that has no other OS Windows, for example, by clicking the kitty dock icon on
+macOS. When there are other OS Windows, new ones are placed as usual.
 If disabled, the :term:`OS Window <os_window>` will be placed by the window manager.
 Note that remembering of position only works if the underlying desktop environment/window
 manager supports it. It never works on Wayland. See also :option:`kitty --position` to
@@ -2084,7 +2089,7 @@ opt(
     option_type='config_or_absolute_path',
     ctype='!window_logo_path',
     long_text="""
-Path to a logo image. Must be in PNG/JPEG/WEBP/GIF/TIFF/BMP format. Relative paths are interpreted
+Path to a logo image. Must be in PNG/JPEG/WEBP/GIF/TIFF/BMP/JXL format. Relative paths are interpreted
 relative to the kitty config directory. The logo is displayed in a corner of
 every kitty window. The position is controlled by :opt:`window_logo_position`.
 Individual windows can be configured to have different logos either using the
@@ -2148,7 +2153,9 @@ redraw-after-pause since kitty can distinguish between a pause and end of
 resizing. On such systems the first number is ignored and redraw is immediate
 after end of resize. On other systems only the first number is used so that kitty
 is "ready" quickly after the end of resizing, while not also continuously
-redrawing, to save energy.
+redrawing, to save energy. There, the first resize after a pause at least this
+long is applied immediately, as it could be the only one, for example, when a
+window manager resizes the OS window.
 """,
 )
 
@@ -2395,8 +2402,8 @@ The tab bar style, can be one of:
     for examples from kitty users.
 :code:`hidden`
     The tab bar is hidden. If you use this, you might want to create
-    a mapping for the :ac:`select_tab` action which presents you with a list of
-    tabs and allows for easy switching to a tab.
+    a mapping for the :ac:`select_tab` action which presents you with thumbnails
+    of all tabs and allows for easy switching to a tab.
 """,
 )
 
@@ -2580,6 +2587,9 @@ use :code:`{sup.index}`. All data available is:
     The name of the kitty session file from which this tab was created, if any.
 :code:`active_session_name`
     The name of the kitty session file from which the active window in this tab was created, if any.
+:code:`domain`
+    The :doc:`domain </kittens/daemon>` the active window in this tab belongs to, if any. Either its
+    :ref:`alias <domain_aliases>` or its address.
 :code:`num_windows`
     The number of windows in the tab.
 :code:`num_window_groups`
@@ -2813,7 +2823,7 @@ opt(
     'none',
     option_type='background_images',
     ctype='!background_images',
-    long_text='Glob pattern matching one or more background images. Must be in PNG/JPEG/WEBP/TIFF/GIF/BMP format.'
+    long_text='Glob pattern matching one or more background images. Must be in PNG/JPEG/WEBP/TIFF/GIF/BMP/JXL format.'
     ' The first one is used as the default image.'
     ' Multiple images are stored in GPU VRAM (on demand) so that transitioning between them is instant.'
     ' In order to move between images in the list of background images, use the remote control command'
@@ -3173,6 +3183,43 @@ Changing this option by reloading the config is not supported.
 )
 
 opt(
+    'new_windows_inherit',
+    'none',
+    option_type='new_windows_inherit',
+    long_text="""
+What new windows, tabs and OS windows take from the currently active window. A comma
+separated list of:
+
+:code:`session`
+    The :ref:`session <sessions>` of the active window.
+:code:`domain`
+    The :doc:`domain </kittens/daemon>` of the active window, so that the program in
+    the new window runs there.
+
+The default, :code:`none`, means neither. For example::
+
+    new_windows_inherit session,domain
+
+This applies to the windows you ask for with the :ac:`new_window`, :ac:`new_tab`
+and :ac:`new_os_window` actions, including when they run a command, the new tab
+button and double clicking in the tab bar, the macOS menus and opening folders in
+kitty. A folder is on this computer, so the window for it does not use a domain on
+another one. The actions such as :ac:`new_window_with_cwd`, that use the directory
+of the active window, always inherit both.
+
+It does not apply to :doc:`launch </launch>`, so you can use it to open a window
+that does not inherit anything::
+
+    map f1 launch --type=tab --domain=! --add-to-session=!
+    map f2 launch --type=os-window --domain=! --add-to-session=!
+
+A window in an existing tab belongs to the session of that tab, unless it was
+created in another one. To have :doc:`launch </launch>` inherit, use
+:code:`--domain=. --add-to-session=.` instead.
+""",
+)
+
+opt(
     '+env',
     '',
     option_type='env',
@@ -3386,6 +3433,43 @@ The password that can be supplied to the :doc:`file transfer kitten
 be used when initiating transfers from trusted computers, over trusted networks
 or encrypted transports, as it allows any programs running on the remote machine
 to read/write to the local filesystem, without permission.
+""",
+)
+
+opt(
+    'harden_graphics_protocol',
+    'no',
+    choices=('no', 'n', 'false', 'yes', 'y', 'true', 'warn-and-allow', 'warn-and-block'),
+    ctype='!harden_graphics_protocol',
+    long_text="""
+Control the use of legacy file transfer methods for transferring data. The legacy methods
+allow programs running on hostile remote hosts to fingerprint your system, probing for
+existence of filenames and their sizes. These methods have been superseded by newer ones
+that prevent this fingerprinting, but it will take some time until programs in
+the wild can be updated to use the new methods.
+The possible values are:
+
+:code:`no`
+    Allow the legacy methods
+
+:code:`yes`
+    Block the legacy methods. This means that programs that use the legacy methods
+    will either have degraded performance or fail to display images. These failures
+    are noted in the kitty processes' STDERR.
+
+:code:`warn-and-block`
+    Like :code:`yes`, but also show a message at the top of the window when a
+    program tries to display an image using these media.
+
+:code:`warn-and-allow`
+    Allow these media, but show a message when a program displays an image using
+    them. This is for finding programs that need to be updated, it does not
+    provide any protection. It finds more programs than :code:`warn-and-block`, as
+    programs that check for support do not use these methods when they are blocked.
+
+When you see a message, please ask the developers of the program to use the
+verified media instead. The full command line of the program is in the kitty log.
+Checking whether these media are supported does not cause messages.
 """,
 )
 
@@ -4012,6 +4096,21 @@ For example::
 
     # This mode will have a 5 second timeout (overrides the global 2 second timeout)
     map --new-mode resize --timeout 5.0 kitty_mod+r
+""",
+)
+
+opt(
+    'multi_key_hint_delay',
+    '-1',
+    option_type='int',
+    long_text="""
+Show the possible next keys after pausing in a multi-key shortcut. Set the delay
+in milliseconds, for example :code:`600`. Negative values disable hints (the
+default) and zero shows them immediately. This delay is independent of
+:opt:`map_timeout`, which is in seconds.
+
+With hints enabled, an unbound :kbd:`Esc` cancels the sequence even before the
+hints appear. See :ref:`multi_key_hints` for how to pass it through instead.
 """,
 )
 
@@ -5020,12 +5119,6 @@ Some more examples::
     # Run a command at a shell prompt (like typing the command and pressing Enter)
     map ctrl+alt+a send_text normal,application some command with arguments\\r
 """,
-)
-
-map(
-    'Open kitty Website',
-    f'open_kitty_website shift+cmd+/ open_url {website_url()}',
-    only='macos',
 )
 
 map(

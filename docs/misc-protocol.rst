@@ -10,7 +10,7 @@ Simple save/restore of all terminal modes
 
 XTerm has the XTSAVE/XTRESTORE escape codes to save and restore terminal
 private modes. However, they require specifying an explicit list of modes to
-save/restore. kitty extends this protocol to specify that when no modes are
+save/restore. kitty extends this protocol so that that when no modes are
 specified, all side-effect free modes should be saved/restored. By side-effects
 we mean things that can affect other terminal state such as cursor position or
 screen contents. Examples of modes that have side effects are: `DECOM
@@ -292,12 +292,22 @@ The common parameters are:
     while it is grabbed, it is the cell nearest to the pointer.
 
 ``px ; py``
-    The position of the mouse pointer in pixels, as signed values, relative
-    to the top left corner of the first cell of the screen. This is the same
-    pixel coordinate system as used for SGR pixel mouse reporting and the
-    ``CSI 14 t`` query. It is negative when the pointer is to the left of or
-    above the first cell, for example, ``7:1`` when it is seven pixels to its
-    left, in the padding or outside the window.
+    The position of the pixel under the mouse pointer, as signed values. The
+    origin is the top left pixel of the first cell of the screen, whose
+    position is ``0 ; 0``. Note that this differs from cell positions, which
+    start at ``1``. ``px`` increases to the right and ``py`` downwards, so
+    with cells that are ``w`` pixels wide, the first column of cells covers
+    ``px`` from ``0`` to ``w - 1`` and the second starts at ``w``. Positions
+    with fractions of a pixel are rounded down. A value is negative when the
+    pointer is to the left of or above the first cell, in the padding or
+    outside the window, for example, ``px`` is ``1:1`` in the column of
+    pixels just left of the first cell.
+
+    The unit is the same pixel as used in the reply to the ``CSI 16 t``
+    query, which reports the size of a cell. The origin is specified here and
+    does not depend on that of SGR pixel mouse reporting (mode ``1016``), for
+    which terminals disagree on whether the top left pixel is ``0 ; 0`` or
+    ``1 ; 1``.
 
 ``buttons``
     The buttons held down after the event, among those whose presses were
@@ -734,6 +744,40 @@ output, without needing a font. kitty implements it as follows:
   registrations fail with :code:`no_space` until text using glyphs is erased
   or scrolls out of the scrollback. Glyphs and the GPU memory used to draw
   them are released when no longer used by any text.
+
+
+.. _restoring_tabs:
+
+Restoring the cells of a tab
+---------------------------------
+
+.. versionadded:: 1.0.0
+
+The cells a tab character moved the cursor over remember that they belong to it,
+so that text copied from the screen has the tab rather than spaces. A tab cannot
+always be recreated by sending the tab character again, for example, after
+resizing the window splits it between two lines. This escape code recreates the
+cells of a tab from spaces that have already been written. kitty uses it to
+restore the screen of a window in a domain when attaching to it. Programs
+have no reason to use it and there is no way to query for support for it.
+Terminals that do not support it ignore it, showing the spaces::
+
+    <ESC>[=<count>;<tab>w
+
+It applies to the ``count`` cells before the cursor, in the line of the cursor.
+When ``tab`` is zero or missing, they are all marked as cells a tab moved the
+cursor over. Otherwise, the first of them becomes the tab character itself,
+covering ``tab - 1`` cells after it, some of which can be on the following
+lines, and the rest are marked. Cells that do not contain a space or are part of
+a :doc:`multicell character <text-sizing-protocol>` are left unchanged. The
+cursor does not move, and the cursor being at the end of a full line, waiting to
+wrap, is not affected.
+
+For example, a tab covering four cells after ``abc``, split by a line five cells
+wide, is (with no new line between the two parts, as the line wraps)::
+
+    abc  <ESC>[=2;5w
+       <ESC>[=3wZ
 
 
 kitty specific private escape codes

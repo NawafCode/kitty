@@ -4,6 +4,7 @@ package themes
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/kovidgoyal/kitty/tools/themes"
 	"github.com/kovidgoyal/kitty/tools/utils"
@@ -32,7 +33,7 @@ func (self *ThemesList) Next(delta int, allow_wrapping bool) bool {
 		return false
 	}
 	idx := self.current_idx + delta
-	if !allow_wrapping && (idx < 0 || idx > self.Len()) {
+	if !allow_wrapping && (idx < 0 || idx >= self.Len()) {
 		return false
 	}
 	for idx < 0 {
@@ -47,7 +48,8 @@ func limit_lengths(text string) string {
 	if len(t) >= len(text) {
 		return text
 	}
-	return t + "…"
+	// Truncation can leave the highlighting of a removed search match open
+	return strings.TrimSuffix(t, themes.MARK_BEFORE) + "…"
 }
 
 func (self *ThemesList) UpdateThemes(themes *themes.Themes) {
@@ -82,7 +84,7 @@ func (self *ThemesList) Lines(num_rows int) []Line {
 	if num_rows < 1 {
 		return nil
 	}
-	ans := make([]Line, 0, len(self.display_strings))
+	ans := make([]Line, 0, min(num_rows, len(self.display_strings)))
 	before_num := utils.Min(self.current_idx, num_rows-1)
 	start := self.current_idx - before_num
 	for i := start; i < utils.Min(start+num_rows, len(self.display_strings)); i++ {

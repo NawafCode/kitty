@@ -7,10 +7,12 @@ import signal
 import subprocess
 import tempfile
 import time
+import warnings
 from contextlib import suppress
+from functools import partial
 from select import select
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from kitty.child import Child, KittyWrapper, children_of_process, cmdline_of_pid, cwd_of_process, memory_used_by_process_tree_rooted_at
 from kitty.constants import is_macos, kitten_exe, kitty_exe
@@ -324,6 +326,111 @@ class LaunchWrapperTest(BaseTest):
         os.close(c.child_fd)
         c.child_fd = None
         return c, spawned['exe'], spawned['argv']
+
+    def test_failure_to_launch_does_not_leak_fds(self):
+        from kitty import child as child_module
+
+        opened, r_pipe, r_openpty = [], os.pipe, child_module.openpty
+
+        def record(func):
+            def ans():
+                fds = func()
+                opened.extend(fds)
+                return fds
+
+            return ans
+
+        boss = SimpleNamespace(encryption_public_key='key', listening_on='', window_id_map={})
+        for target, num_fds in ((child_module.fast_data_types, 6), (Child, 0)):
+            name = 'spawn' if num_fds else 'prepare_command'
+            del opened[:]
+            c = Child(['/bin/prog'], '/', stdin=b'data')
+            with (
+                patch.object(target, name, side_effect=ValueError('deliberate')),
+                patch.object(child_module.fast_data_types, 'get_boss', return_value=boss),
+                patch.object(child_module, 'openpty', record(r_openpty)),
+                patch.object(child_module.os, 'pipe', record(r_pipe)),
+                self.assertRaisesRegex(ValueError, 'deliberate'),
+            ):
+                c.fork()
+            self.ae(len(opened), num_fds)
+            for fd in opened:
+                self.assertRaises(OSError, os.fstat, fd)
+
+    def test_shell_environment_when_shell_cannot_be_run(self):
+        from kitty.utils import read_resolved_shell_environment
+
+        with tempfile.NamedTemporaryFile() as f, patch('kitty.child.openpty') as openpty, patch('kitty.utils.log_error'):
+            os.chmod(f.name, 0o600)
+            for shell in ('/does/not/exist', f.name):
+                openpty.return_value = fds = os.openpty()
+                self.ae(dict(read_resolved_shell_environment.__wrapped__((shell,))), {})
+                for fd in fds:
+                    self.assertRaises(OSError, os.fstat, fd)
+
+    def test_failure_to_run_background_process(self):
+        import socket
+
+        from kitty.boss import Boss
+
+        errors, peer_fds, opened = [], [], []
+
+        def show_error(title, msg):
+            # opening the window showing the error reuses the fds that were closed
+            errors.append(msg)
+            opened.extend(os.pipe())
+
+        def inject_peer(fd):
+            peer_fds.append(fd)
+            return 1
+
+        boss = SimpleNamespace(show_error=show_error, encryption_public_key='key', peer_data_map={}, child_monitor=SimpleNamespace(inject_peer=inject_peer))
+        boss.add_fd_based_remote_control = partial(Boss.add_fd_based_remote_control, boss)
+        with patch('kitty.boss.is_wayland', return_value=False), patch('kitty.boss.thread_write') as thread_write:
+            Boss.run_background_process(boss, ['/nonexistent'], stdin=b'data', allow_remote_control=True)
+        self.assertFalse(thread_write.called)
+        self.ae(len(errors), 1)
+        with socket.socket(fileno=peer_fds[0]) as peer:
+            self.ae(peer.recv(1), b'')
+        for fd in opened:
+            os.close(fd)
+
+    def test_death_of_background_process_is_reported(self):
+        # Only the child monitor must reap a monitored process, so destroying
+        # its Popen object must not
+        from kitty.boss import Boss
+
+        pids = []
+
+        def wait_for_exit(pid):
+            pids.append(pid)
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+        boss = SimpleNamespace(background_process_death_notify_map={})
+        with patch('kitty.boss.is_wayland', return_value=False), patch('kitty.boss.monitor_pid', wait_for_exit), warnings.catch_warnings():
+            warnings.simplefilter('ignore', ResourceWarning)
+            Boss.run_background_process(boss, ['true'], notify_on_death=Mock())
+        self.ae(list(boss.background_process_death_notify_map), pids)
+        self.ae(os.waitpid(pids[0], 0), (pids[0], 0))
+
+    def test_failure_to_monitor_background_process(self):
+        # the process is running, so it must still be given its STDIN
+        from kitty.boss import Boss
+
+        boss = SimpleNamespace(background_process_death_notify_map={})
+        notify_on_death, timers = Mock(), []
+        with (
+            patch('kitty.boss.is_wayland', return_value=False),
+            patch('kitty.boss.monitor_pid', side_effect=ValueError('too many')),
+            patch('kitty.boss.add_timer', lambda callback, *a: timers.append(callback)),
+            patch('kitty.boss.thread_write') as thread_write,
+        ):
+            Boss.run_background_process(boss, ['true'], stdin=b'data', notify_on_death=notify_on_death)
+        os.close(thread_write.call_args.args[0])
+        self.ae(thread_write.call_args.args[1], b'data')
+        self.ae(boss.background_process_death_notify_map, {})
+        timers.pop()(None)
+        self.ae(notify_on_death.call_args.args[0], -1)
 
     def _recording(self, ans):
         def func(ctx):
@@ -929,7 +1036,160 @@ read -r _
         self.assertTrue(self.contexts[-1].is_default_shell)
 
 
+class BackgroundProcessTest(BaseTest):
+    def test_background_process_env(self):
+        from kitty import child as child_module
+        from kitty.boss import Boss
+        from kitty.launch import get_env, parse_launch_args
+        from kitty.options.utils import DELETE_ENV_VAR
+
+        procs = []
+        real_popen = subprocess.Popen
+
+        def popen(*a, **kw):
+            procs.append(real_popen(*a, **kw))
+            return procs[-1]
+
+        def run(env):
+            r, w = os.pipe()
+            boss = SimpleNamespace(background_process_death_notify_map={})
+            try:
+                with patch('kitty.boss.is_wayland', return_value=False), patch('subprocess.Popen', popen):
+                    Boss.run_background_process(boss, ['/bin/sh', '-c', 'echo "${FROM_CONF-unset} ${GONE-unset} ${FOO-unset} ${BAR-unset}"'], env=env, stdout=w)
+            finally:
+                os.close(w)
+            with open(r) as f:
+                ans = f.read().strip()
+            procs.pop().wait()
+            return ans
+
+        with (
+            patch.dict(os.environ, {'GONE': 'inherited', 'FOO': 'inherited'}),
+            patch.object(child_module.default_env, 'env', None, create=True),
+            patch.object(child_module.default_env, 'lc_ctype_set_by_user', False, create=True),
+        ):
+            # env FROM_CONF=yes and env GONE in kitty.conf
+            child_module.set_default_env({'FROM_CONF': 'yes', 'GONE': DELETE_ENV_VAR})
+            for args, expected in (
+                ((), 'yes unset inherited unset'),
+                (('--env=BAR=1',), 'yes unset inherited 1'),
+                (('--env=FOO', '--env=BAR=1'), 'yes unset unset 1'),
+            ):
+                opts = parse_launch_args(['--type=background', *args, 'prog']).opts
+                # as launch() does
+                self.ae(run(get_env(opts) or None), expected, args)
+
+
+class TooManyChildrenTest(BaseTest):
+    def test_nothing_is_created_when_there_are_too_many_children(self) -> None:
+        from kitty.boss import Boss
+        from kitty.tabs import Tab, TabManager
+        from kitty.types import TooManyChildren
+
+        boss = SimpleNamespace(ensure_room_for_child=Mock(side_effect=TooManyChildren('Too many children')))
+        # the fakes have nothing else, so doing anything before the check fails differently
+        tab, tm = SimpleNamespace(), SimpleNamespace()
+        with patch('kitty.tabs.get_boss', return_value=boss):
+            for func in (
+                lambda: Tab.new_window(tab),
+                lambda: Tab.add_domain_window(tab, None),
+                lambda: TabManager.new_tab.__wrapped__(tm),
+                lambda: Boss._new_os_window(boss, ()),
+            ):
+                with self.assertRaises(TooManyChildren):
+                    func()
+
+    def test_domain_windows_awaiting_attach_need_room(self) -> None:
+        from kitty.boss import Boss
+        from kitty.domains import Domains
+
+        def window(window_id: int = 1, is_monitored: bool = False, window_closed: bool = False) -> SimpleNamespace:
+            return SimpleNamespace(window_id=window_id, is_monitored=is_monitored, window_closed=window_closed)
+
+        domains = Domains()
+        # only the first needs a child later
+        domains.by_address['a'] = SimpleNamespace(children=[window(), window(is_monitored=True), window(window_closed=True), window(window_id=0)])
+        for free, expected in ((3, 2), (1, 0), (0, 0)):
+            boss = SimpleNamespace(child_monitor=SimpleNamespace(num_of_free_child_slots=Mock(return_value=free)), domains=domains)
+            self.ae(Boss.num_of_free_window_slots.fget(boss), expected)
+
+    def test_session_windows_are_skipped_when_there_are_too_many(self) -> None:
+        from kitty.tabs import SpecialWindow, Tab
+        from kitty.types import TooManyChildren
+
+        window = SimpleNamespace(id=1, created_in_session_name='', serialized_id=0)
+        groups = SimpleNamespace(set_active_window_group_for=Mock(), window_for_id=lambda wid: window)
+        tab = SimpleNamespace(
+            new_special_window=Mock(side_effect=[window, TooManyChildren('Too many children')]),
+            resize_window=Mock(),
+            windows=groups,
+            created_in_session_name='',
+            num_of_windows_not_created=0,
+        )
+        specs = [
+            SimpleNamespace(
+                launch_spec=SpecialWindow(['prog']), serialized_id=0, resize_spec=('wider', 2), focus_matching_window_spec='', restored_scrollback=b'x'
+            )
+            for _ in range(2)
+        ]
+        with patch('kitty.tabs.get_boss'):
+            Tab._startup(tab, SimpleNamespace(windows=specs, active_window_idx=1, layout_state=None))
+        self.ae(tab.num_of_windows_not_created, 1)
+        tab.resize_window.assert_called_once()  # not for the skipped window
+        groups.set_active_window_group_for.assert_called_once_with(1)
+
+    def test_tabs_left_empty_by_skipped_session_windows_are_removed(self) -> None:
+        from kitty.tabs import TabManager
+
+        tabs = [MagicMock(num_of_windows_not_created=n) for n in (0, 2)]
+        tm = MagicMock(tabs=[], created_in_session_name='')
+        session = SimpleNamespace(tabs=[None, None], active_tab_idx=0, focus_tab_spec=None)
+        with patch('kitty.tabs.Tab', side_effect=tabs), patch('kitty.tabs.get_boss') as get_boss, patch('kitty.tabs.log_error') as log:
+            TabManager.add_tabs_from_session.__wrapped__(tm, session)
+        get_boss.return_value._cleanup_tab_after_window_removal.assert_called_once_with(tabs[1])
+        self.assertIn('2 windows', log.call_args.args[0])
+
+    def test_error_is_logged_when_there_is_no_room_to_show_it(self) -> None:
+        from kitty.boss import Boss
+
+        window = Mock()
+        boss = SimpleNamespace(window_for_dispatch=window, num_of_free_window_slots=0)
+        with patch('kitty.boss.log_error') as log:
+            Boss.show_error(boss, 'title', 'message')
+        log.assert_called_once_with('title: message')
+        window.tabref.return_value.new_special_window.assert_not_called()
+
+
 class FirstWindowExitCodeTest(BaseTest):
+    def test_first_window_exit_code_monitoring(self):
+        from kitty.boss import Boss, FirstWindowExitCode
+
+        class FakeChild:
+            def __init__(self, pid):
+                self.pid = pid
+                self.callbacks = []
+
+            def add_to_monitor(self, monitor, window_id: int, screen):
+                pass
+
+            def notify_on_exit(self, callback):
+                self.callbacks.append(callback)
+
+        for pid in (None, 100):
+            boss = SimpleNamespace(child_monitor=None, window_id_map={}, first_window_exit_code=FirstWindowExitCode())
+            first, second = FakeChild(pid), FakeChild(200)
+            for i, child in enumerate((first, second)):
+                Boss.add_child(boss, SimpleNamespace(id=i + 1, child=child, screen=None))
+            # only the first window counts, even if its program is not run by this process
+            self.ae((len(first.callbacks), len(second.callbacks)), (1, 0))
+            self.ae(boss.first_window_exit_code.pid, pid or 0)
+            if pid is None:
+                with patch('kitty.boss.log_error') as log:
+                    self.ae(boss.first_window_exit_code.wait_for_exit(), 1)
+                self.assertIn('has not exited', log.call_args.args[0])
+            first.callbacks[0](3 << 8, None)
+            self.ae(boss.first_window_exit_code.wait_for_exit(), 3)
+
     def test_first_window_exit_code(self) -> None:
         from kitty.boss import FirstWindowExitCode
 
@@ -972,3 +1232,16 @@ class FirstWindowExitCodeTest(BaseTest):
         # No program was started
         with patch('kitty.boss.log_error', errors.append):
             self.ae(FirstWindowExitCode().wait_for_exit(), 1)
+
+
+class BackgroundLaunchTest(BaseTest):
+    def test_background_launch_cwd(self):
+        from kitty.launch import launch, parse_launch_args
+
+        boss = SimpleNamespace(active_window_for_cwd=None, active_window=None, run_background_process=Mock())
+        with patch.dict(os.environ, {'HOME': '/home/someone', 'PROJ': 'proj'}):
+            # expanded as for windows, see Child
+            for cwd, expected in (('~/proj', '/home/someone/proj'), ('$HOME/$PROJ', '/home/someone/proj'), ('/abs/dir', '/abs/dir')):
+                spec = parse_launch_args(['--type=background', f'--cwd={cwd}', 'prog'])
+                launch(boss, spec.opts, spec.args)
+                self.ae(boss.run_background_process.call_args.kwargs['cwd'], expected)

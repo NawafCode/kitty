@@ -70,6 +70,10 @@ type View struct {
 	// hover_style, if not nil, see SetHover()
 	hover_x, hover_y int
 	hover_style      func(*vt.CellStyle)
+	// Changes the style of all the cells of the text, before those of the
+	// selection, the matches and the hyperlink under the mouse, nil for none,
+	// see SetTextStyle()
+	text_style func(*vt.CellStyle)
 	// The size of a cell in pixels, zero if not known, in which case no images are shown
 	cell_width, cell_height int
 	// Counts the rows of the input, see rows.go, and is called by the
@@ -555,7 +559,10 @@ func (self *View) ScrollToLineStart() error {
 // with other lines, rather than restyled, see Source.Restyle()
 func (self *View) SourceChanged(was_at_end bool) error {
 	if generation, _, _ := self.src.State(); generation != self.generation {
-		same_lines := self.src.SameLines(self.generation)
+		// the position is kept in the lines that are the same, or that
+		// continue them after the tail of live input was replaced
+		_, unchanged := self.src.Unchanged(self.generation)
+		same_lines := unchanged || self.src.SameLines(self.generation)
 		self.generation, self.win = generation, nil
 		clear(self.caches)
 		if !same_lines {
@@ -599,25 +606,23 @@ func (self *View) RenderColumns(from, limit uint) ([]string, error) {
 	}
 	x := uint(self.x - w.layout.origin)
 	bottom := top + int(self.height)
-	restyle := self.restyle(w, top, bottom, self.row_info(w, top, bottom))
-	return w.rect_restyled(top, bottom, x+min(from, self.columns), x+min(limit, self.columns), restyle), nil
+	return self.styled_rows(w, top, bottom, self.row_info(w, top, bottom), x+min(from, self.columns), x+min(limit, self.columns)), nil
 }
 
-// The rows shown, as for Frame.Rows, without the highlights of the search
-// and the selection, and without the blank cells after their text, for
-// writing them to the terminal one below the other, as the text the pager
-// leaves on it
-func (self *View) RenderText() ([]string, error) {
+// The number of lines up to the end of the last line shown, the lines of
+// the input from the start that are written to the terminal on quitting
+// with --dump-on-exit=to-current
+func (self *View) LinesToEndOfShown() (int, error) {
 	w, top, err := self.parse_shown()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	bottom := top + int(self.height)
-	if self.wrap {
-		return w.text_rect(top, bottom, 0, w.layout.columns), nil
+	bottom := min(top+int(self.height), w.num_rows())
+	if bottom <= top {
+		return 0, nil
 	}
-	x := uint(self.x - w.layout.origin)
-	return w.text_rect(top, bottom, x, x+self.columns), nil
+	line, _ := w.line_of_row(bottom - 1)
+	return line + 1, nil
 }
 
 // What to show of the input
@@ -628,12 +633,11 @@ func (self *View) Render() (ans Frame, err error) {
 	}
 	bottom := top + int(self.height)
 	ans.Info = self.row_info(w, top, bottom)
-	restyle := self.restyle(w, top, bottom, ans.Info)
 	if self.wrap {
-		ans.Rows = w.rect_restyled(top, bottom, 0, w.layout.columns, restyle)
+		ans.Rows = self.styled_rows(w, top, bottom, ans.Info, 0, w.layout.columns)
 	} else {
 		x := uint(self.x - w.layout.origin)
-		ans.Rows = w.rect_restyled(top, bottom, x, x+self.columns, restyle)
+		ans.Rows = self.styled_rows(w, top, bottom, ans.Info, x, x+self.columns)
 	}
 	ans.AtEnd = w.num_rows() <= bottom
 	ans.Images = self.images_shown(w, top)

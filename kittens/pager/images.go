@@ -196,6 +196,7 @@ func (p *placement) shown(x, y, columns, height, cw, ch int) (ans shown_image, o
 	}
 	ans = shown_image{n: p.n, id: g.Id, image: p.image, x: x, y: y, cmd: fmt.Sprintf(
 		"x=%d,y=%d,w=%d,h=%d,c=%d,r=%d,X=%d,Y=%d,z=%d", hz.src, v.src, hz.size, v.size, hz.cells, v.cells, hz.offset, v.offset, g.Z_index)}
+	ans.cmd += sampling_key(&g)
 	return ans, true
 }
 
@@ -204,10 +205,12 @@ func (p *placement) shown(x, y, columns, height, cw, ch int) (ans shown_image, o
 // changed are placed again, and those no longer shown are deleted, and the
 // images transmitted to it, by their id on it
 type images_state struct {
-	placed  map[int]shown_image
-	ids     map[int]uint32
-	next_id uint32
-	sent    map[uint32]uint64
+	// Whether the terminal supports zstd compression of image data
+	use_zstd bool
+	placed   map[int]shown_image
+	ids      map[int]uint32
+	next_id  uint32
+	sent     map[uint32]uint64
 }
 
 func (self *images_state) init() {
@@ -231,7 +234,7 @@ func (self *images_state) transmit(image uint64, id uint32, term terminal, src *
 	if !ok {
 		return false
 	}
-	gc := graphics.GraphicsCommand{}
+	gc := graphics.GraphicsCommand{UseZstd: self.use_zstd}
 	gc.SetAction(graphics.GRT_action_transmit).SetQuiet(graphics.GRT_quiet_silent).SetImageId(id).SetFormat(
 		pixel_formats[format]).SetDataWidth(uint64(width)).SetDataHeight(uint64(height))
 	term.write(gc.AsAPC(data))
@@ -309,8 +312,16 @@ func (self *images_state) forget_positions() {
 	}
 }
 
+// The k key of the put command, if it has one
+func sampling_key(g *vt.GraphicsCommand) string {
+	if g.Sampling_mode != 0 {
+		return fmt.Sprintf(",k=%d", g.Sampling_mode)
+	}
+	return ""
+}
+
 // The escape code that creates the virtual placement of the command
 func virtual_placement(g *vt.GraphicsCommand) string {
-	return fmt.Sprintf("\x1b_Ga=p,U=1,q=2,i=%d,p=%d,x=%d,y=%d,w=%d,h=%d,c=%d,r=%d\x1b\\",
-		g.Id, g.Placement_id, g.X_offset, g.Y_offset, g.Width, g.Height, g.Num_cells, g.Num_lines)
+	return fmt.Sprintf("\x1b_Ga=p,U=1,q=2,i=%d,p=%d,x=%d,y=%d,w=%d,h=%d,c=%d,r=%d%s\x1b\\",
+		g.Id, g.Placement_id, g.X_offset, g.Y_offset, g.Width, g.Height, g.Num_cells, g.Num_lines, sampling_key(g))
 }

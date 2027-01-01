@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // The graphics manager, a port of kitty/graphics.c without the parts that
@@ -16,6 +17,7 @@ import (
 const (
 	max_image_dimension           = 10000
 	default_storage_limit         = 320 * 1024 * 1024
+	max_image_filename_size       = 2048
 	max_graphics_data_size        = 4 * 100000000
 	default_frame_gap             = 40
 	parent_depth_limit            = 8
@@ -58,8 +60,24 @@ type image_ref struct {
 	cell_x_offset, cell_y_offset, num_cols, num_rows, effective_num_rows, effective_num_cols uint32
 	z_index                                                                                  int32
 	start_row, start_column                                                                  int32
-	client_id                                                                                uint32
-	src_rect                                                                                 image_rect
+	// The number of columns the image was moved left by, to be in view after the screen became narrower, see
+	// keep_images_in_view()
+	moved_left_by int32
+	// Set by resize() for keep_images_in_view()
+	keep_in_view bool
+	// The size of a cell when the image was placed and the offsets in a cell of that size. When the cell size
+	// changes the image is scaled so that it is in the same cells, see rescale()
+	placed struct {
+		cell               cell_pixel_size
+		x_offset, y_offset uint32
+	}
+	// The size to draw the image at relative to its size in pixels, when neither num_cols nor num_rows is set
+	scale     float32
+	client_id uint32
+	src_rect  image_rect
+	// The centers of the outermost pixels of the source rectangle the client asked for, see ImageRef in graphics.h
+	sample_rect   image_rect
+	sampling_mode uint8
 	// The internal id of the virtual ref a cell image was created from, which is a cell image if this is not zero
 	virtual_ref_id uint64
 	// Virtual refs are not displayed but are prototypes for the refs placed using Unicode placeholders
@@ -72,6 +90,13 @@ type image_ref struct {
 	// The id of the smooth scroll region the image moves with, zero if none
 	smooth_scroll_region uint32
 }
+
+// The values of the k key, matches SamplingMode
+const (
+	sampling_linear uint32 = iota
+	sampling_linear_clamped
+	sampling_nearest
+)
 
 type image_rect struct {
 	left, top, right, bottom float32
@@ -97,22 +122,35 @@ type graphics_image struct {
 	max_loops, current_loop                                   uint32
 	// The placements of the image, in the order they were made
 	refs []*image_ref
+	// The id with which the scrollback pager refers to an image the client
+	// gave no id, see assign_pager_ids(), zero until it is given one
+	pager_id uint32
+	// With which private commands refer to the image, zero for none
+	handle uint64
 }
 
 // The data being loaded by a command, perhaps in several chunks, matches LoadData in graphics.h
 type graphics_load_data struct {
 	// The data received so far, and the most that is accepted. That is the size of the data of
-	// the image, with a little more for the header of compressed data. Not allocated in advance.
+	// the image, with a little more for the header of compressed data.
 	buf          []byte
 	buf_capacity uint64
+	// The last buffer allocated for directly transmitted data. Only these are used again, see image_buffers, as they are
+	// known to have no other users, unlike the data that comes from ImageFilePolicy.ReadData.
+	own_buf []byte
 	// The data of the image once it has been processed, which is the start of buf
-	data                                                        []byte
+	data []byte
+	// What data was decoded from, when it was, see cached_image_data
+	original                                                    []byte
+	encoding                                                    image_encoding
 	data_sz                                                     uint64
 	is_4byte_aligned, is_opaque, loading_completed_successfully bool
 	indexed_px_sz                                               uint8
 	width, height                                               uint32
 	start_command                                               GraphicsCommand
 	loading_for                                                 image_and_frame
+	// The id of a query, to reply to it when its last chunk arrives
+	query_id uint32
 }
 
 // The images of a screen and their placements, matches GraphicsManager in graphics.h
@@ -120,12 +158,29 @@ type graphics_manager struct {
 	// The most data of images to keep, the least recently used images are removed first
 	storage_limit     uint64
 	currently_loading graphics_load_data
-	image_id_counter  uint64
-	used_storage      uint64
-	images            []*graphics_image
+	// That of private commands, so that they do not disturb the transmissions of programs
+	private_loading graphics_load_data
+	// The images whose data, or animation, commands have used, see TakeImageAccesses()
+	accessed         []uint64
+	image_id_counter uint64
+	// The last id given to an image for the scrollback pager, see assign_pager_ids()
+	pager_id_counter uint64
+	used_storage     uint64
+	images           []*graphics_image
+	// Index of the images that have a client id, which no two of them share. Only set_client_id() and
+	// delete_image_at() change it, and only new_image() and delete_image_at() change images.
+	images_by_client_id map[uint32]*graphics_image
 	// The data of the frames of the images, in place of the disk cache of kitty
-	cache      map[image_and_frame][]byte
-	cache_size uint64
+	cache map[image_and_frame]cached_image_data
+	// When the data of the frames that could be compressed was added, see graphics_compress.go
+	uncompressed map[image_and_frame]time.Time
+	// The changes of frames, and when the images whose frames are to be compared
+	// last changed, see graphics_changes.go
+	changes        map[image_and_frame]*frame_change
+	changed_images map[uint64]time.Time
+	// Counts the data stored in the cache, see cached_image_data.version
+	version_counter uint64
+	cache_size      uint64
 	// The code and message of the error of the command being handled, empty if there is none
 	command_response string
 	// Counts the use of images
@@ -144,7 +199,7 @@ type graphics_manager struct {
 
 // A graphics manager that asks policy which files it may read
 func new_graphics_manager(policy *ImageFilePolicy) *graphics_manager {
-	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame][]byte), policy: policy}
+	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), uncompressed: make(map[image_and_frame]time.Time), changes: make(map[image_and_frame]*frame_change), changed_images: make(map[uint64]time.Time), images_by_client_id: make(map[uint32]*graphics_image), policy: policy}
 }
 
 // The images the manager has
@@ -168,30 +223,6 @@ func (self *graphics_manager) tick() uint64 {
 	return self.clock
 }
 
-// Take ownership of data and store it for the frame x, replacing what was stored. Matches add_to_cache()
-func (self *graphics_manager) add_to_cache(x image_and_frame, data []byte) {
-	self.remove_from_cache(x)
-	self.cache[x] = data
-	self.cache_size += uint64(len(data))
-}
-
-// Matches remove_from_cache()
-func (self *graphics_manager) remove_from_cache(x image_and_frame) {
-	if d, found := self.cache[x]; found {
-		self.cache_size -= uint64(len(d))
-		delete(self.cache, x)
-	}
-}
-
-// A copy of the data stored for the frame x, which the caller can change. Matches read_from_cache()
-func (self *graphics_manager) read_from_cache(x image_and_frame) ([]byte, bool) {
-	d, found := self.cache[x]
-	if !found {
-		return nil, false
-	}
-	return slices.Clone(d), true
-}
-
 // The image with the internal id, or nil. Matches img_by_internal_id()
 func (self *graphics_manager) img_by_internal_id(id uint64) *graphics_image {
 	for _, img := range self.images {
@@ -204,12 +235,15 @@ func (self *graphics_manager) img_by_internal_id(id uint64) *graphics_image {
 
 // Matches img_by_client_id()
 func (self *graphics_manager) img_by_client_id(id uint32) *graphics_image {
-	for _, img := range self.images {
-		if img.client_id == id {
-			return img
-		}
+	return self.images_by_client_id[id]
+}
+
+// Give an image that has no client id one, which no other image may have. Matches set_client_id()
+func (self *graphics_manager) set_client_id(img *graphics_image, id uint32) {
+	img.client_id = id
+	if id != 0 {
+		self.images_by_client_id[id] = img
 	}
-	return nil
 }
 
 // The newest image with the number. Matches img_by_client_number()
@@ -292,9 +326,17 @@ func (self *graphics_manager) free_image_resources(img *graphics_image) {
 // Matches remove_image()
 func (self *graphics_manager) remove_image(img *graphics_image) {
 	if i := slices.Index(self.images, img); i >= 0 {
-		self.free_image_resources(img)
-		self.images = slices.Delete(self.images, i, i+1)
+		self.delete_image_at(i)
 	}
+}
+
+// Free the image at index i of images and remove it. Matches remove_image_itr()
+func (self *graphics_manager) delete_image_at(i int) {
+	img := self.images[i]
+	delete(self.images_by_client_id, img.client_id) // zero is never a key
+	self.free_image_resources(img)
+	delete(self.changed_images, img.internal_id) // there is nothing left to compare
+	self.images = slices.Delete(self.images, i, i+1)
 }
 
 // Remove the images the predicate is true for, except the one with the internal id skip. Matches remove_images()
@@ -460,6 +502,9 @@ func (b *query_keys) put(g *GraphicsCommand) {
 	b.uint('r', g.Num_lines)
 	b.one('C', g.Cursor_movement)
 	b.one('U', g.Unicode_placement)
+	if g.Sampling_mode <= sampling_nearest {
+		b.uint('k', g.Sampling_mode)
+	}
 	b.int('z', g.Z_index)
 	b.uint('P', g.Parent_id)
 	b.uint('Q', g.Parent_placement_id)
@@ -469,7 +514,7 @@ func (b *query_keys) put(g *GraphicsCommand) {
 
 // The keys of the command g, of a query with e=, that are supported for its action, to tell the client what is.
 // Matches supported_keys_for_query()
-func supported_keys_for_query(g *GraphicsCommand) string {
+func supported_keys_for_query(g *GraphicsCommand, requires_verified bool) string {
 	action := g.Report_supported
 	if action == 0 || !strings.ContainsRune("tTqpdfacr", rune(action)) {
 		return ""
@@ -478,7 +523,9 @@ func supported_keys_for_query(g *GraphicsCommand) string {
 	b.printf(",e=%c", action)
 	switch action {
 	case 't', 'T', 'q', 'f':
-		b.flag('t', g.Transmission_type)
+		if !requires_verified || unverified_medium(g) == 0 {
+			b.flag('t', g.Transmission_type)
+		}
 		b.flag('o', g.Compressed)
 		f := g.Format
 		if f == graphics_format_rgb || f == graphics_format_rgba || f == graphics_format_png || (action != 'f' && (f == graphics_format_indexed || f == graphics_format_indexed_alpha)) {

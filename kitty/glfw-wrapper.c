@@ -473,6 +473,12 @@ load_glfw(const char* path) {
     *(void **) (&glfwSetCocoaToggleFullscreenIntercept_impl) = dlsym(handle, "glfwSetCocoaToggleFullscreenIntercept");
     if (glfwSetCocoaToggleFullscreenIntercept_impl == NULL) dlerror(); // clear error indicator
 
+    *(void **) (&glfwSetCocoaFullscreenChangedCallback_impl) = dlsym(handle, "glfwSetCocoaFullscreenChangedCallback");
+    if (glfwSetCocoaFullscreenChangedCallback_impl == NULL) dlerror(); // clear error indicator
+
+    *(void **) (&glfwCocoaIsFullscreenPending_impl) = dlsym(handle, "glfwCocoaIsFullscreenPending");
+    if (glfwCocoaIsFullscreenPending_impl == NULL) dlerror(); // clear error indicator
+
     *(void **) (&glfwSetApplicationShouldHandleReopen_impl) = dlsym(handle, "glfwSetApplicationShouldHandleReopen");
     if (glfwSetApplicationShouldHandleReopen_impl == NULL) dlerror(); // clear error indicator
 
@@ -482,8 +488,14 @@ load_glfw(const char* path) {
     *(void **) (&glfwGetCocoaKeyEquivalent_impl) = dlsym(handle, "glfwGetCocoaKeyEquivalent");
     if (glfwGetCocoaKeyEquivalent_impl == NULL) dlerror(); // clear error indicator
 
+    *(void **) (&glfwCocoaSearchMenusForAllKeys_impl) = dlsym(handle, "glfwCocoaSearchMenusForAllKeys");
+    if (glfwCocoaSearchMenusForAllKeys_impl == NULL) dlerror(); // clear error indicator
+
     *(void **) (&glfwCocoaRequestRenderFrame_impl) = dlsym(handle, "glfwCocoaRequestRenderFrame");
     if (glfwCocoaRequestRenderFrame_impl == NULL) dlerror(); // clear error indicator
+
+    *(void **) (&glfwCocoaGetFramePeriod_impl) = dlsym(handle, "glfwCocoaGetFramePeriod");
+    if (glfwCocoaGetFramePeriod_impl == NULL) dlerror(); // clear error indicator
 
     *(void **) (&glfwCocoaSetWindowResizeCallback_impl) = dlsym(handle, "glfwCocoaSetWindowResizeCallback");
     if (glfwCocoaSetWindowResizeCallback_impl == NULL) dlerror(); // clear error indicator

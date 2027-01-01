@@ -19,6 +19,9 @@
 #include "base64.h"
 #include <sys/socket.h>
 #include <sys/types.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 #include "cleanup.h"
 #include "safe-wrappers.h"
@@ -499,17 +502,19 @@ expand_ansi_c_escapes(PyObject *self UNUSED, PyObject *src) {
         PyUnicode_WRITE(dest_kind, dest_data, dest_idx, ch); \
         dest_idx++;                                          \
     }
-#define write_digits(base)                                        \
-    {                                                             \
-        hex_digits[hex_digit_idx] = 0;                            \
-        if (hex_digit_idx > 0) w(strtol(hex_digits, NULL, base)); \
-        hex_digit_idx = 0;                                        \
-        state = NORMAL;                                           \
-    }
-#define add_digit(base)                                           \
-    {                                                             \
-        hex_digits[hex_digit_idx++] = ch;                         \
-        if (idx >= PyUnicode_GET_LENGTH(src)) write_digits(base); \
+#define write_digits(base)                             \
+    {                                                  \
+        hex_digits[hex_digit_idx] = 0;                 \
+        if (hex_digit_idx > 0) {                       \
+            long val = strtol(hex_digits, NULL, base); \
+            if (0xd800 <= val && val <= 0xdfff) {      \
+                w(0xfffd);                             \
+            } else if (val <= 0x10ffff) {              \
+                w(val);                                \
+            }                                          \
+        }                                              \
+        hex_digit_idx = 0;                             \
+        state = NORMAL;                                \
     }
     START_ALLOW_CASE_RANGE
     while (idx < PyUnicode_GET_LENGTH(src)) {
@@ -524,21 +529,26 @@ expand_ansi_c_escapes(PyObject *self UNUSED, PyObject *src) {
                 w(ch);
             } break;
             case CONTROL_CHAR:
-                w(ch & 0x1f);
+                w(ch == '?' ? 0x7f : ch & 0x1f);
+                // as in bash, \c\\ is a single control character
+                if (ch == '\\' && idx < PyUnicode_GET_LENGTH(src) && PyUnicode_READ(kind, data, idx) == '\\') idx++;
                 state = NORMAL;
                 break;
             case HEX_DIGIT: {
-                if (hex_digit_idx < max_num_hex_digits && (('0' <= ch && ch <= '9') || ('a' <= ch && ch <= 'f') || ('A' <= ch && ch <= 'F')))
-                    add_digit(16) else {
-                        write_digits(16);
-                        idx--;
-                    }
+                if (hex_digit_idx < max_num_hex_digits && (('0' <= ch && ch <= '9') || ('a' <= ch && ch <= 'f') || ('A' <= ch && ch <= 'F'))) {
+                    hex_digits[hex_digit_idx++] = ch;
+                } else {
+                    write_digits(16);
+                    idx--;
+                }
             }; break;
             case OCT_DIGIT: {
-                if ('0' <= ch && ch <= '7' && hex_digit_idx < max_num_hex_digits) add_digit(16) else {
-                        write_digits(8);
-                        idx--;
-                    }
+                if ('0' <= ch && ch <= '7' && hex_digit_idx < max_num_hex_digits) {
+                    hex_digits[hex_digit_idx++] = ch;
+                } else {
+                    write_digits(8);
+                    idx--;
+                }
             }; break;
             case PREV_ESC: {
                 state = NORMAL;
@@ -593,7 +603,11 @@ expand_ansi_c_escapes(PyObject *self UNUSED, PyObject *src) {
             } break;
         }
     }
-#undef add_digit
+    switch (state) { // digits pending at the end of the string
+        case HEX_DIGIT: write_digits(16); break;
+        case OCT_DIGIT: write_digits(8); break;
+        default: break;
+    }
 #undef write_digits
 #undef w
     END_ALLOW_CASE_RANGE
@@ -831,7 +845,26 @@ set_uint_at_address(PyObject *self UNUSED, PyObject *const *args, Py_ssize_t nar
     Py_RETURN_NONE;
 }
 
+#if defined(__APPLE__) || defined(__FreeBSD__)
+static PyObject *
+read_sysctl(PyObject *self UNUSED, PyObject *name) {
+    if (!PyUnicode_Check(name)) {
+        PyErr_SetString(PyExc_TypeError, "name must be a string");
+        return NULL;
+    }
+    const char *n = PyUnicode_AsUTF8(name);
+    if (!n) return NULL;
+    char buf[256];
+    size_t sz = sizeof(buf);
+    if (sysctlbyname(n, buf, &sz, NULL, 0) != 0) return PyErr_SetFromErrno(PyExc_OSError);
+    return PyBytes_FromStringAndSize(buf, sz);
+}
+#endif
+
 static PyMethodDef module_methods[] = {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    METHODB(read_sysctl, METH_O),
+#endif
     METHODB(replace_c0_codes_except_nl_space_tab, METH_O),
     METHODB(read_file, METH_O),
     {"parse_cli_from_spec", parse_cli_from_python_spec, METH_VARARGS, ""},
@@ -855,6 +888,9 @@ static PyMethodDef module_methods[] = {
     {"char_props_for", py_char_props_for, METH_O, ""},
     {"split_into_graphemes", (PyCFunction)split_into_graphemes, METH_O, ""},
     {"thread_write", (PyCFunction)cm_thread_write, METH_VARARGS, ""},
+    {"stdin_stream_start", (PyCFunction)cm_stdin_stream_start, METH_VARARGS, ""},
+    {"stdin_stream_write", (PyCFunction)cm_stdin_stream_write, METH_VARARGS, ""},
+    {"stdin_stream_close", (PyCFunction)cm_stdin_stream_close, METH_O, ""},
     {"locale_is_valid", (PyCFunction)locale_is_valid, METH_VARARGS, ""},
     {"shm_open", (PyCFunction)py_shm_open, METH_VARARGS, ""},
     {"shm_unlink", (PyCFunction)py_shm_unlink, METH_VARARGS, ""},
@@ -917,6 +953,7 @@ extern bool init_kittens(PyObject *module);
 extern bool init_logging(PyObject *module);
 extern bool init_png_reader(PyObject *module);
 extern bool init_utmp(PyObject *module);
+extern bool init_strip_ansi(PyObject *module);
 extern bool init_loop_utils(PyObject *module);
 extern bool init_systemd_module(PyObject *module);
 extern bool init_mime_cache(PyObject *module);
@@ -988,6 +1025,7 @@ PyInit_fast_data_types(void) {
     if (!init_font_select(m)) return NULL;
     if (!init_startup_timing(m)) return NULL;
     if (!init_utmp(m)) return NULL;
+    if (!init_strip_ansi(m)) return NULL;
     if (!init_loop_utils(m)) return NULL;
     if (!init_crypto_library(m)) return NULL;
     if (!init_systemd_module(m)) return NULL;

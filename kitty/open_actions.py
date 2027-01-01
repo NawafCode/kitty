@@ -8,7 +8,7 @@ import shlex
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from typing import Any, NamedTuple
-from urllib.parse import ParseResult, unquote, urlparse
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from .conf.utils import KeyAction, to_cmdline_implementation
 from .constants import config_dir, config_dir_files_ignored
@@ -54,7 +54,9 @@ def parse(lines: Iterable[str]) -> Iterator[OpenAction]:
         if key == 'action':
             raw_actions.append(rest)
         elif key in ('mime', 'ext', 'protocol', 'file', 'path', 'url', 'fragment_matches'):
-            if key != 'url':
+            if key not in ('url', 'fragment_matches'):
+                # url and fragment_matches are regular expressions, matched
+                # against the unchanged URL and fragment
                 rest = rest.lower()
             match_criteria.append(MatchCriteria(key, rest))
         elif key == 'action_alias':
@@ -70,7 +72,15 @@ def parse(lines: Iterable[str]) -> Iterator[OpenAction]:
         entries.append((tuple(match_criteria), tuple(raw_actions)))
 
     with to_cmdline_implementation.filter_env_vars(
-        'URL', 'FILE_PATH', 'FILE', 'FRAGMENT', 'URL_PATH', 'NETLOC', EDITOR=shlex.join(get_editor()), SHELL=resolved_shell(get_options())[0]
+        'URL',
+        'FILE_PATH',
+        'UNSAFE_FILE_PATH',
+        'FILE',
+        'FRAGMENT',
+        'URL_PATH',
+        'NETLOC',
+        EDITOR=shlex.join(get_editor()),
+        SHELL=resolved_shell(get_options())[0],
     ):
         for mc, action_defns in entries:
             actions: list[KeyAction] = []
@@ -79,7 +89,7 @@ def parse(lines: Iterable[str]) -> Iterator[OpenAction]:
             yield OpenAction(mc, tuple(actions))
 
 
-def url_matches_criterion(purl: 'ParseResult', url: str, unquoted_path: str, mc: MatchCriteria) -> bool:
+def url_matches_criterion(purl: 'SplitResult', url: str, unquoted_path: str, mc: MatchCriteria) -> bool:
     if mc.type == 'url':
         import re
 
@@ -151,7 +161,7 @@ def url_matches_criterion(purl: 'ParseResult', url: str, unquoted_path: str, mc:
             return False
 
 
-def url_matches_criteria(purl: 'ParseResult', url: str, unquoted_path: str, criteria: Iterable[MatchCriteria]) -> bool:
+def url_matches_criteria(purl: 'SplitResult', url: str, unquoted_path: str, criteria: Iterable[MatchCriteria]) -> bool:
     for x in criteria:
         try:
             if not url_matches_criterion(purl, url, unquoted_path, x):
@@ -163,7 +173,8 @@ def url_matches_criteria(purl: 'ParseResult', url: str, unquoted_path: str, crit
 
 def actions_for_url_from_list(url: str, actions: Iterable[OpenAction]) -> Iterator[KeyAction]:
     try:
-        purl = urlparse(url)
+        # urlparse() splits off everything after a semicolon in the last path component.
+        purl = urlsplit(url)
     except Exception:
         return
     path = unquote(purl.path)
@@ -177,7 +188,11 @@ def actions_for_url_from_list(url: str, actions: Iterable[OpenAction]) -> Iterat
 
     env = {
         'URL': url,
-        'FILE_PATH': path,
+        # URLs can come from untrusted programs, do not let relative paths be
+        # interpreted as options, commands (+cmd in vim) or URLs (term://cmd in
+        # nvim) by programs. Absolute paths are left unchanged by join().
+        'FILE_PATH': posixpath.join('.', path) if path else '',
+        'UNSAFE_FILE_PATH': path,
         'URL_PATH': up,
         'FILE': posixpath.basename(path),
         'FRAGMENT': frag,

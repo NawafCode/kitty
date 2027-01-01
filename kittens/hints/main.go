@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/tty"
@@ -109,6 +110,21 @@ func hints_text_color(confval string) (ans string) {
 	return
 }
 
+// Marks are in the order they appear in the text and do not overlap
+func replace_marks(text string, marks []Mark, replacement func(mark *Mark, mark_text string) string) string {
+	buf := strings.Builder{}
+	buf.Grow(2 * len(text))
+	pos := 0
+	for i := range marks {
+		mark := &marks[i]
+		buf.WriteString(text[pos:mark.Start])
+		buf.WriteString(replacement(mark, text[mark.Start:mark.End]))
+		pos = mark.End
+	}
+	buf.WriteString(text[pos:])
+	return buf.String()
+}
+
 func main(_ *cli.Command, o *Options, args []string) (rc int, err error) {
 	o.HintsTextColor = hints_text_color(o.HintsTextColor)
 	output := tui.KittenOutputSerializer()
@@ -178,7 +194,7 @@ func main(_ *cli.Command, o *Options, args []string) (rc int, err error) {
 		if hint == "" {
 			hint = " "
 		}
-		hint_runes := len(hint)
+		hint_runes := utf8.RuneCountInString(hint)
 		runes := []rune(mark_text)
 		if len(runes) <= hint_runes {
 			mark_text = ""
@@ -188,19 +204,20 @@ func main(_ *cli.Command, o *Options, args []string) (rc int, err error) {
 			if strings.Contains(replaced_text, "\n") {
 				buf := strings.Builder{}
 				buf.Grow(2 * len(hint))
-				h := hint
+				h := []rune(hint)
 				parts := strings.Split(replaced_text, "\n")
 				for i, x := range parts {
 					if x != "" {
-						buf.WriteString(h[:len(x)])
-						h = h[len(x):]
+						n := utf8.RuneCountInString(x)
+						buf.WriteString(string(h[:n]))
+						h = h[n:]
 					}
 					if i != len(parts)-1 {
 						buf.WriteString("\n")
 					}
 				}
-				if h != "" {
-					buf.WriteString(h)
+				if len(h) > 0 {
+					buf.WriteString(string(h))
 				}
 				hint = buf.String()
 			}
@@ -211,15 +228,12 @@ func main(_ *cli.Command, o *Options, args []string) (rc int, err error) {
 	}
 
 	render := func() string {
-		ans := text
-		for i := len(all_marks) - 1; i >= 0; i-- {
-			mark := &all_marks[i]
+		ans := replace_marks(text, all_marks, func(mark *Mark, mark_text string) string {
 			if ignore_mark_indices.Has(mark.Index) {
-				continue
+				return mark_text
 			}
-			mtext := highlight_mark(mark, ans[mark.Start:mark.End])
-			ans = ans[:mark.Start] + mtext + ans[mark.End:]
-		}
+			return highlight_mark(mark, mark_text)
+		})
 		ans = strings.ReplaceAll(ans, "\x00", "")
 		return strings.TrimRightFunc(strings.NewReplacer("\r", "\r\n", "\n", "\r\n").Replace(ans), unicode.IsSpace)
 	}
@@ -368,7 +382,11 @@ func main(_ *cli.Command, o *Options, args []string) (rc int, err error) {
 		result.Match[i] = m.Text + match_suffix
 		result.Groupdicts[i] = m.Groupdict
 	}
-	fmt.Println(output(result))
+	s, err := output(result)
+	if err != nil {
+		return 1, err
+	}
+	fmt.Println(s)
 	return
 }
 

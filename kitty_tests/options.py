@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from unittest.mock import patch
 
 from kitty.constants import SOFTWARE_GPU_DRIVERS, available_gpu_drivers, gpu_driver_path, kitty_exe
 from kitty.fast_data_types import Color, test_cursor_blink_easing_function
@@ -31,6 +32,30 @@ class TestConfParsing(BaseTest):
 
     def test_launcher(self):
         launcher(self)
+
+    def test_repeated_codepoint_ranges(self):
+        # A repeated range must move to the end, as later rules override earlier overlapping ones
+        rules = (
+            ('symbol_map U+41-U+43 X', 'narrow_symbols U+41-U+43 1'),
+            ('symbol_map U+42 Y', 'narrow_symbols U+42 2'),
+            ('symbol_map U+41-U+43 Z', 'narrow_symbols U+41-U+43 3'),
+        )
+        lines = tuple(line for rule in rules for line in rule)
+        from kitty.config import load_config
+        from kitty.options.types import Options
+
+        def check(opts: Options) -> None:
+            self.ae(list(opts.symbol_map.items()), [((0x42, 0x42), 'Y'), ((0x41, 0x43), 'Z')])
+            self.ae(list(opts.narrow_symbols.items()), [((0x42, 0x42), 2), ((0x41, 0x43), 3)])
+
+        check(load_config(overrides=lines))
+        first, second = os.path.join(self.tdir, 'first.conf'), os.path.join(self.tdir, 'second.conf')
+        with open(first, 'w') as f:
+            f.write('\n'.join(lines[:4]))
+        with open(second, 'w') as f:
+            f.write('\n'.join(lines[4:]))
+        check(load_config(first, second))
+        check(load_config(first, overrides=lines[4:]))
 
     def test_cli_parsing(self):
         cli_parsing(self)
@@ -159,6 +184,15 @@ class TestConfParsing(BaseTest):
         # several images, from a glob, cannot be one value
         keys = round_trip(opts._replace(background_image=(image, image + '2')))
         self.assertNotIn('background_image', keys)
+
+    def test_background_images_glob(self) -> None:
+        from kitty.guess_mime_type import guess_type
+        from kitty.options.utils import background_images
+
+        for name in ('a.png', 'b.JXL', 'c.webp', 'd.txt'):
+            open(os.path.join(self.tdir, name), 'w').close()
+        self.ae(background_images(os.path.join(self.tdir, '*')), tuple(os.path.join(self.tdir, x) for x in ('a.png', 'b.JXL', 'c.webp')))
+        self.ae(guess_type('/a/b.jxl'), 'image/jxl')
 
     def test_configured_background_image_change(self) -> None:
         # the options and the stored image follow the configured background
@@ -486,6 +520,15 @@ version
     t('-1 -v0', fails=True, version_called=True)
     t('-1 --version', fails=True, version_called=True)
     t('-f=3.142 --int 17', float=3.142, int=17)
+    # only the last flag in a group can take a value
+    for flag in 'slcif':
+        t(f'-{flag}1 x', fails=f'-{flag} flag must be followed by a value not another flag')
+        t(f'-{flag}0=x', fails=f'-{flag} flag must be followed by a value not another flag')
+    t('-s1', fails='-s flag must be followed by a value not another flag')
+    t('-1l', fails='-l flag must be followed by an argument')
+    t('-1s x y', leftover=['y'], bool_set=True, simple_string='x')
+    t('-10l=a -s b -1', bool_set=True, bool_reset=False, list=['a'], simple_string='b')
+    t('-01c b -l x', bool_set=True, bool_reset=False, choice='b', list=['x'])
 
 
 def font_size_clamping(self: 'BaseTest') -> None:
@@ -585,6 +628,10 @@ def launcher(self):
         test(cmdline, assertions)
 
     t('', original_argv=[kexe], argv=[])
+    for cmdline in ('-o1 font_size=12', '-ofont_size=12', '-1c1', '-T1 x'):
+        cp = subprocess.run([kexe, '+testing-launcher-code'] + cmdline.split(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.assertEqual(cp.returncode, 1, cmdline)
+        self.assertIn('must be followed by a value not another flag', cp.stderr.decode(), cmdline)
     t(
         '--title=xxx --start-as maximized -c=a -c b cat',
         title='xxx',
@@ -601,6 +648,10 @@ def launcher(self):
     t('+open -1 --help', argv=['+open', '-1', '--help'])
     si('+open -1 moose', argv=[kexe, '+open', '-1', 'moose'], open_urls=['moose'])
     si('+open -1 --instance-group=g x y', instance_group='g', open_urls=['x', 'y'])
+    # options of +connect can come after the name of the domain
+    si('+connect work -1 --instance-group=g', instance_group='g', argv=[kexe, '+connect', 'work', '-1', '--instance-group=g'])
+    si('+ connect work --session=moose -1', session='moose')
+    dt('+connect work --detach', detach_exec_argv=[kexe, '+connect', 'work', '--detach'])
     dt(
         '--detach --session=moose --detached-log=xyz',
         detached_log='xyz',
@@ -838,6 +889,19 @@ def conf_parsing(self):
     cb('linear(0, 0.25 75%, 1)', first=EasingFunction('linear', linear_x=(0.0, 0.75, 1.0), linear_y=(0, 0.25, 1.0)))
     cb('linear(0, 0.25 25% 75%, 1)', first=EasingFunction('linear', linear_x=(0.0, 0.25, 0.75, 1.0), linear_y=(0, 0.25, 0.25, 1.0)))
 
+    def lx(src, *xaxis):
+        opts = p('cursor_blink_interval ' + src)
+        self.ae(xaxis, opts.cursor_blink_interval[1].linear_x, src)
+
+    lx('linear(0, 0.3, 0.6 50%, 1)', 0, 0.25, 0.5, 1)
+    lx('linear(0 0%, 0.5, 1)', 0, 0.5, 1)
+    lx('linear(0, 0.2 25%, 0.4, 0.6, 1)', 0, 0.25, 0.5, 0.75, 1)
+    lx('linear(0, 0.5 50%, 0.7, 0.8 100%)', 0, 0.5, 0.75, 1)
+    lx('linear(0, 0.5 50%, 0.7, 0.8 75%, 1)', 0, 0.5, 0.625, 0.75, 1)
+    lx('linear(0, 0.5 50%, 0.7 25%, 1)', 0, 0.5, 0.5, 1)
+    lx('linear(0, 0.5 50%, 0.6, 0.8 25%, 1)', 0, 0.5, 0.5, 0.5, 1)
+    lx('linear(0, 0.5 75% 25%, 1)', 0, 0.75, 0.75, 1)
+
     # test that easing functions give expected values
     def ef(spec, tests, only_single=True, duration=0.5, accuracy=0):
         cfv = p('cursor_blink_interval ' + spec).cursor_blink_interval
@@ -850,6 +914,8 @@ def conf_parsing(self):
     ef('linear', {0: 1, 0.25: 0.5, 0.5: 0, 0.75: 0.5, 1: 1}, only_single=False)
 
     ef('linear(0, 0.25 25% 75%, 1)', {0: 0, 0.25: 0.25, 0.3: 0.25, 0.75: 0.25, 1: 1})
+    ef('linear(0 0%, 0.5, 1)', {0: 0, 0.25: 0.25, 0.5: 0.5, 1: 1})
+    ef('linear(0, 0.25, 0.5 50%, 1)', {0.25: 0.25, 0.5: 0.5, 0.75: 0.75})
     linear_vals = {0: 0, 1: 1, 0.1234: 0.1234, 0.6453: 0.6453}
     for spec in ('linear', 'linear(0, 1)', 'cubic-bezier(0, 0, 1, 1)', 'cubic-bezier(0.2, 0.2, 0.7, 0.7)'):
         ef(spec, linear_vals)
@@ -893,6 +959,21 @@ def conf_parsing(self):
     self.ae(opts.background_blur, 77)
     self.ae(opts.background_image_linear, True)
     self.ae(opts.background_image_layout, 'clamped')
+    # python geninclude scripts that call sys.exit()
+    exit_py = os.path.join(self.tdir, 'exit.py')
+    for code, ok in {'': True, '0': True, '3': False, '"no network"': False}.items():
+        with self.subTest(code=code):
+            with open(exit_py, 'w') as g:
+                print(f'import sys\nprint("background_opacity .66")\nsys.exit({code})', file=g)
+            opts = p(f'geninclude {exit_py}', 'cursor green', num_err=0, bad_line_num=0 if ok else 1)
+            self.ae(opts.background_opacity, 0.66 if ok else defaults.background_opacity)
+            self.ae(opts.cursor, to_color('green'))
+            if not ok:
+                self.assertIn('exit code: ' + code.strip('"'), str(bad_lines[0].exception))
+    # absolute and invalid globinclude patterns
+    opts = p(f'globinclude {base}/f?', num_err=0)
+    self.ae(opts.foreground, to_color('red'))
+    p('globinclude /', num_err=1)
     with open(os.path.join(self.tdir, 'a'), 'w') as a:
         print('background red', file=a)
         print('include b', file=a)
@@ -902,6 +983,21 @@ def conf_parsing(self):
     opts = p(f'include {a.name}', num_err=0, bad_line_num=1)
     self.ae(opts.foreground, to_color('red'))
     self.ae(opts.background, to_color('red'))
+    with patch.dict(os.environ, {'ENVINCLUDE': 'background green\nenvinclude ENVINC*'}):
+        opts = p('envinclude ENVINCLUDE', num_err=0, bad_line_num=1)
+    self.ae(opts.background, to_color('green'))
+    with patch.dict(os.environ, {'ENVINCLUDE': 'background green'}):
+        opts = p('envinclude ENVINCLUDE', 'background red', 'envinclude ENVINCLUDE', num_err=0)
+    self.ae(opts.background, to_color('green'))
+    # globinclude with absolute and ~ paths
+    os.makedirs(os.path.join(self.tdir, 'aglob', 'sub'))
+    with open(os.path.join(self.tdir, 'aglob', 'sub', 'x.conf'), 'w') as f:
+        print('selection_foreground blue', file=f)
+    opts = p(f'globinclude {self.tdir}/aglob/**/*.conf', num_err=0)
+    self.ae(opts.selection_foreground, to_color('blue'))
+    with patch.dict(os.environ, {'HOME': self.tdir}):
+        opts = p('globinclude ~/aglob/*/x.conf', num_err=0)
+    self.ae(opts.selection_foreground, to_color('blue'))
 
     # remap_modifier. NOTE: parsing only. Whether the permutation is applied
     # simultaneously rather than sequentially is a property of

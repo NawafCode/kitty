@@ -35,7 +35,7 @@ from weakref import WeakValueDictionary
 
 from kitty.types import WindowResizeDrag
 
-from .child import cached_process_data, default_env, set_default_env
+from .child import BaseChild, cached_process_data, default_env, set_default_env
 from .cli import create_opts, green, parse_args
 from .cli_stub import CLIOptions, SaveAsSessionOptions
 from .clipboard import (
@@ -69,6 +69,7 @@ from .constants import (
     supports_primary_selection,
     website_url,
 )
+from .domains import DomainChild, Domains, address_of_domain
 from .fast_data_types import (
     BOTTOM_EDGE,
     CLOSE_BEING_CONFIRMED,
@@ -120,6 +121,7 @@ from .fast_data_types import (
     get_os_window_title,
     get_tab_being_dragged,
     get_window_being_dragged,
+    glfw_get_monitor_geometry,
     glfw_get_monitor_workarea,
     global_font_size,
     grab_keyboard,
@@ -139,7 +141,6 @@ from .fast_data_types import (
     ring_bell,
     run_with_activation_token,
     safe_pipe,
-    send_data_to_peer,
     set_application_quit_request,
     set_background_image,
     set_boss,
@@ -164,10 +165,17 @@ from .launch_wrapper import user_launch_request
 from .layout.base import set_layout_options
 from .notifications import NotificationManager
 from .options.types import Options, choices_for_background_image_layout, nullable_colors
-from .options.utils import KeyboardMode, KeyDefinition, MapType, clamp_font_size
-from .os_window_size import initial_window_size_func
+from .options.utils import DELETE_ENV_VAR, KeyboardMode, KeyDefinition, MapType, clamp_font_size
+from .os_window_size import initial_window_size_func, remembered_window_position, remembered_window_state, window_state_from_cli
 from .popups import pad_popup, popup_for_choices, popup_for_line
-from .scrollback_pager import ScrollbackPager, env_for_pager, resolve_scrollback_pager, scrollback_pager_cmdline
+from .scrollback_pager import (
+    LiveHistoryFeed,
+    ScrollbackPager,
+    StdinStream,
+    env_for_pager,
+    resolve_scrollback_pager,
+    scrollback_pager_cmdline,
+)
 from .session import (
     Session,
     close_session_with_confirm,
@@ -175,22 +183,24 @@ from .session import (
     default_save_as_session_opts,
     get_os_window_sizing_data,
     goto_session,
+    launch_background_processes,
     most_recent_session,
     save_as_session,
 )
 from .shaders.slang import load_shader_programs
 from .simple_cli_definitions import grab_keyboard_docs
-from .tabs import DropDirection, SpecialWindow, SpecialWindowInstance, Tab, TabDict, TabManager
-from .types import AsyncResponse, CloseEvent, FloatSpec, LayerShellConfig, SingleInstanceData, WindowSystemMouseEvent, ac
+from .tabs import DropDirection, Inheritance, SpecialWindow, SpecialWindowInstance, Tab, TabDict, TabManager, inheritance_from
+from .types import AsyncResponse, CloseEvent, FloatSpec, LayerShellConfig, SingleInstanceData, TooManyChildren, WindowSystemMouseEvent, ac
 from .typing_compat import PopenType, TypedDict
 from .utils import (
+    UnsafeURL,
     cleanup_ssh_control_masters,
+    delete_temp_image_file,
     func_name,
     get_editor,
     get_new_os_window_size,
     is_ok_to_read_image_file,
     is_ok_to_read_image_path,
-    is_path_in_temp_dir,
     log_error,
     open_url,
     parse_address_spec,
@@ -208,6 +218,8 @@ from .utils import (
 from .window import CommandOutput, CwdRequest, Window, global_watchers
 
 if TYPE_CHECKING:
+    from .domain_startup import ConnectOnReopen
+    from .domain_startup import Request as ConnectRequest
     from .fast_data_types import OSWindowSize
     from .rc.base import ResponseType
 # }}}
@@ -332,12 +344,29 @@ def listen_on(spec: str, robust_atexit: Atexit) -> tuple[int, str]:
     return s.fileno(), spec
 
 
-def data_for_at(w: Window | None, arg: str, add_wrap_markers: bool = False) -> str | None:
+def stdin_places_images(w: Window, arg: str) -> bool:
+    # Whether the text of data_for_at() for arg can place the images of w, which only the ANSI text of the main screen
+    # with its history, or of the output of a command on it, can
+    if arg == '@ansi_alternate_scrollback':
+        return w.screen.is_using_alternate_linebuf()
+    return not w.screen.is_using_alternate_linebuf() and arg in (
+        '@ansi',
+        '@ansi_screen_scrollback',
+        '@ansi_first_cmd_output_on_screen',
+        '@ansi_last_cmd_output',
+        '@ansi_last_visited_cmd_output',
+    )
+
+
+def data_for_at(w: Window | None, arg: str, add_wrap_markers: bool = False, add_image_placements: bool = False) -> str | None:
     if not w:
         return None
 
+    add_placements = add_image_placements and stdin_places_images(w, arg)
+
     def as_text(**kw: bool) -> str:
         kw['add_wrap_markers'] = add_wrap_markers
+        kw['add_placements'] = add_placements
         return w.as_text(**kw) if w else ''
 
     if arg == '@selection':
@@ -361,15 +390,15 @@ def data_for_at(w: Window | None, arg: str, add_wrap_markers: bool = False) -> s
     if arg == '@first_cmd_output_on_screen':
         return w.cmd_output(CommandOutput.first_on_screen, add_wrap_markers=add_wrap_markers)
     if arg == '@ansi_first_cmd_output_on_screen':
-        return w.cmd_output(CommandOutput.first_on_screen, as_ansi=True, add_wrap_markers=add_wrap_markers)
+        return w.cmd_output(CommandOutput.first_on_screen, as_ansi=True, add_wrap_markers=add_wrap_markers, add_placements=add_placements)
     if arg == '@last_cmd_output':
         return w.cmd_output(CommandOutput.last_run, add_wrap_markers=add_wrap_markers)
     if arg == '@ansi_last_cmd_output':
-        return w.cmd_output(CommandOutput.last_run, as_ansi=True, add_wrap_markers=add_wrap_markers)
+        return w.cmd_output(CommandOutput.last_run, as_ansi=True, add_wrap_markers=add_wrap_markers, add_placements=add_placements)
     if arg == '@last_visited_cmd_output':
         return w.cmd_output(CommandOutput.last_visited, add_wrap_markers=add_wrap_markers)
     if arg == '@ansi_last_visited_cmd_output':
-        return w.cmd_output(CommandOutput.last_visited, as_ansi=True, add_wrap_markers=add_wrap_markers)
+        return w.cmd_output(CommandOutput.last_visited, as_ansi=True, add_wrap_markers=add_wrap_markers, add_placements=add_placements)
     return None
 
 
@@ -414,14 +443,17 @@ class FirstWindowExitCode:
     """
 
     def __init__(self) -> None:
+        # Zero if the program is not run by this process
         self.pid = 0
+        self.is_monitoring = False
         self.exit_code: int | None = None
 
-    def monitor(self, pid: int, boss: 'Boss') -> None:
+    def monitor(self, child: BaseChild) -> None:
         # Must be called before the child is marked as ready, as it cannot
         # exit before that, so it cannot be reaped before it is monitored
-        self.pid = pid
-        boss.monitor_pid(pid, self.on_child_death)
+        self.is_monitoring = True
+        self.pid = child.pid or 0
+        child.notify_on_exit(self.on_child_death)
 
     def on_child_death(self, wait_status: int, err: Exception | None) -> None:
         if err is None:
@@ -438,6 +470,9 @@ class FirstWindowExitCode:
         if self.exit_code is not None:
             return self.exit_code
         if not self.pid:
+            if self.is_monitoring:
+                log_error('The program in the first window has not exited, cannot report its exit code')
+                return 1
             log_error('No program was started in the first window, cannot report its exit code')
             return 1
         hangup_sent = False
@@ -539,6 +574,12 @@ class VisualSelect:
             focus_os_window(self.prev_os_window_id, True)
 
 
+def shows_only_placeholders(tm: TabManager) -> bool:
+    "Such OS windows are closed once the real windows have been created"
+    windows = tuple(w for tab in tm for w in tab)
+    return bool(windows) and all(w.is_connect_placeholder for w in windows)
+
+
 class Boss:
     def __init__(
         self,
@@ -547,6 +588,7 @@ class Boss:
         cached_values: dict[str, Any],
         global_shortcuts: dict[str, SingleKey],
         talk_fd: int = -1,
+        connect_request: 'ConnectRequest | None' = None,
     ):
         self.drag_resize_of_window = WindowResizeDrag()
         self.atexit = Atexit()
@@ -565,6 +607,7 @@ class Boss:
         # Set when the user confirmed quitting
         self.quit_confirmed = False
         self.peer_data_map: dict[int, dict[str, Sequence[str]] | None] = {}
+        self.domains = Domains()
         self.background_process_death_notify_map: dict[int, Callable[[int, Exception | None], None]] = {}
         self.encryption_key = EllipticCurveKey()
         self.encryption_public_key = f'{RC_ENCRYPTION_PROTOCOL_VERSION}:{base64.b85encode(self.encryption_key.public).decode("ascii")}'
@@ -606,6 +649,11 @@ class Boss:
             listen_fd,
         )
         self.args: CLIOptions = args
+        self.connect_on_reopen: 'ConnectOnReopen | None' = None
+        if connect_request is not None:
+            from .domain_startup import ConnectOnReopen
+
+            self.connect_on_reopen = ConnectOnReopen(connect_request, args)
         self.first_window_exit_code = FirstWindowExitCode() if args.exit_code_from_first_window else None
         self.mouse_handler: Callable[[WindowSystemMouseEvent], None] | None = None
         set_boss(self)
@@ -624,7 +672,7 @@ class Boss:
         with Window.set_ignore_focus_changes_for_new_windows():
             for startup_session in si:
                 # The window state from the CLI options will override and apply to every single OS window in startup session
-                wstate = self.args.start_as if self.args.start_as and self.args.start_as != 'normal' else None  # ty: ignore[redundant-condition]
+                wstate = window_state_from_cli(self.args.start_as)
                 wid = self.add_os_window(startup_session, window_state=wstate, os_window_id=os_window_id)
                 if startup_session.focus_os_window:
                     focused_os_window = wid
@@ -656,9 +704,16 @@ class Boss:
             wname = wname or getattr(startup_session, 'os_window_name', None) or self.args.name or wclass
             wtitle = override_title or getattr(startup_session, 'os_window_title', None) or self.args.title
             window_state = window_state or getattr(startup_session, 'os_window_state', None)
+            # the first of the real OS windows takes the place of the last closed one
+            replaces_last_closed = all(shows_only_placeholders(tm) for tm in self.os_window_map.values())
+            if window_state is None and replaces_last_closed:
+                has_size = bool(getattr(startup_session, 'os_window_size', None))
+                window_state = remembered_window_state(opts_for_size or get_options(), self.cached_values, has_size)
             wstate = parse_os_window_state(window_state) if window_state is not None else None
             if x is None and y is None and startup_session is not None and startup_session.os_window_position is not None and not is_wayland():
                 x, y = startup_session.os_window_position
+            if x is None and y is None and replaces_last_closed:
+                x, y = remembered_window_position(get_options(), self.cached_values)
             with startup_notification_handler(do_notify=startup_id is not None, startup_id=startup_id) as pre_show_callback:
                 os_window_id = create_os_window(
                     initial_window_size_func(size_data, self.cached_values),
@@ -718,10 +773,13 @@ class Boss:
                         'background_opacity': bo,
                     }
 
-    def serialize_state_as_session(self, session_path: str = '', ser_opts: SaveAsSessionOptions | None = None) -> Iterator[str]:
+    def serialize_state_as_session(
+        self, session_path: str = '', ser_opts: SaveAsSessionOptions | None = None, matched_windows: frozenset[Window] | None = None
+    ) -> Iterator[str]:
         if ser_opts is None:
             ser_opts = default_save_as_session_opts()
-        matched_windows = frozenset(self.match_windows(ser_opts.match)) if ser_opts.match else None
+        if matched_windows is None and ser_opts.match:
+            matched_windows = frozenset(self.match_windows(ser_opts.match))
         s = {current_focused_os_window_id(): 2, last_focused_os_window_id(): 1}
         is_first = True
         for os_window_id in sorted(self.os_window_map, key=lambda wid: s.get(wid, 0)):
@@ -788,6 +846,7 @@ class Boss:
                 'state',
                 'neighbor',
                 'session',
+                'domain',
             ),
             wids,
             get_matches,
@@ -838,6 +897,7 @@ class Boss:
                 'recent',
                 'state',
                 'session',
+                'domain',
             ),
             set(tim),
             get_matches,
@@ -897,27 +957,45 @@ class Boss:
                         return os_window_id
         return None
 
-    def _new_os_window(self, args: SpecialWindowInstance | Iterable[str], cwd_from: CwdRequest | None = None) -> int:
+    def inheritance_for_new_window(self, has_local_cwd: bool = False) -> Inheritance:
+        return inheritance_from(self.window_for_dispatch or self.active_window_for_cwd, has_local_cwd)
+
+    def _new_os_window(self, args: SpecialWindowInstance | Iterable[str], cwd_from: CwdRequest | None = None, inherit: Inheritance = Inheritance()) -> int:
         if isinstance(args, SpecialWindowInstance):
             sw: SpecialWindowInstance | None = args
         else:
             args = tuple(args)
             sw = self.args_to_special_window(args, cwd_from, launch_type='os-window') if args else None
+        self.ensure_room_for_child()
+        sow = None if cwd_from is None else cwd_from.window
+        # In a domain the shell must be run the same way as in new tabs, as the path to
+        # the shell on this computer is meaningless on another one
+        if sw is None and (inherit.domain or (sow is not None and sow.child.remote_domain)):
+            sw = SpecialWindow(None, cwd_from=cwd_from, launch_request=user_launch_request('os-window', cwd_from), use_shell=True)
+        if sw is not None and inherit != Inheritance():
+            sw = sw._replace(inherit=inherit)
         startup_session = next(create_sessions(get_options(), special_window=sw, cwd_from=cwd_from))
         startup_session.session_name = ''
         ans = self.add_os_window(startup_session)
-        if cwd_from is not None and (sow := cwd_from.window) and (tm := self.os_window_map.get(ans)):
-            if session_name := sow.effective_session_name:
-                tm.created_in_session_name = session_name
-                for tab in tm:
-                    tab.created_in_session_name = session_name
-                    for w in tab:
-                        w.created_in_session_name = session_name
+        session_name = inherit.session_name or (sow.effective_session_name if sow else '')
+        if session_name and (tm := self.os_window_map.get(ans)):
+            tm.created_in_session_name = session_name
+            for tab in tm:
+                tab.created_in_session_name = session_name
+                for w in tab:
+                    w.created_in_session_name = session_name
         return ans
 
     @ac('win', 'New OS Window')
     def new_os_window(self, *args: str) -> None:
-        self._new_os_window(args)
+        self._new_os_window(args, inherit=self.inheritance_for_new_window())
+
+    def application_reopen(self) -> None:
+        "The application was activated with no visible windows, for example, by clicking its icon in the macOS Dock"
+        if self.os_window_map or self.connect_on_reopen is None:
+            self.new_os_window()
+        else:
+            self.connect_on_reopen(self)
 
     @property
     def active_window_for_cwd(self) -> Window | None:
@@ -940,37 +1018,54 @@ class Boss:
     def new_os_window_with_wd(self, wd: str | list[str], str_is_multiple_paths: bool = False) -> None:
         if isinstance(wd, str):
             wd = wd.split(os.pathsep) if str_is_multiple_paths else [wd]
+        inherit = self.inheritance_for_new_window(has_local_cwd=True)
         for path in wd:
             special_window = SpecialWindow(None, cwd=path, launch_request=user_launch_request('os-window'))
-            self._new_os_window(special_window)
+            self._new_os_window(special_window, inherit=inherit)
+
+    @property
+    def num_of_free_window_slots(self) -> int:
+        # The windows of domains that are not attached need a child once they attach
+        return max(0, self.child_monitor.num_of_free_child_slots() - self.domains.num_of_windows_awaiting_attach)
+
+    def ensure_room_for_child(self) -> None:
+        "Call before creating anything for a new window, such as its process, tab or OS window"
+        if not self.num_of_free_window_slots:
+            raise TooManyChildren('Too many children')
 
     def add_child(self, window: Window) -> None:
-        assert window.child.pid is not None and window.child.child_fd is not None
-        self.child_monitor.add_child(window.id, window.child.pid, window.child.child_fd, window.screen)
+        window.child.add_to_monitor(self.child_monitor, window.id, window.screen)
         self.window_id_map[window.id] = window
-        if (fw := self.first_window_exit_code) is not None and not fw.pid:
-            fw.monitor(window.child.pid, self)
+        if (fw := self.first_window_exit_code) is not None and not fw.is_monitoring:
+            fw.monitor(window.child)
 
     def _handle_remote_command(self, cmd: memoryview, window: Window | None = None, peer_id: int = 0) -> RCResponse:
         from .remote_control import is_cmd_allowed, parse_cmd, remote_control_allowed
 
-        response = None
         window = window or None
-        from_socket = peer_id > 0
-        is_fd_peer = from_socket and peer_id in self.peer_data_map
-        window_has_remote_control = bool(window and window.allow_remote_control)
+        # The id is negative for programs in domains, which use a socket of the
+        # daemon, see Domain.on_remote_control_command(). The window is then
+        # known, so what is allowed is the same as when using the terminal, except
+        # that programs on this computer could also connect to the socket kitty listens on.
+        from_socket = peer_id > 0 or (peer_id < 0 and window is not None and self.domains.can_use_socket(window))
+        is_fd_peer = peer_id > 0 and peer_id in self.peer_data_map
+        domain_has_remote_control = self.domains.allow_remote_control(window)
+        window_has_remote_control = domain_has_remote_control or bool(window and window.allow_remote_control)
         if not window_has_remote_control and not is_fd_peer:
             if self.allow_remote_control == 'n':
                 return {'ok': False, 'error': 'Remote control is disabled'}
             if self.allow_remote_control == 'socket-only' and not from_socket:
                 return {'ok': False, 'error': 'Remote control is allowed over a socket only'}
         try:
-            pcmd = parse_cmd(cmd, self.encryption_key)
+            pcmd = parse_cmd(cmd, *self.domains.decryption_key_for(window))
         except Exception as e:
             log_error(f'Failed to parse remote command with error: {e}')
-            return response
+            pcmd = {}
         if not pcmd:
-            return response
+            if peer_id < 0:
+                # The clock of the other computer can be wrong, for example
+                return {'ok': False, 'error': 'The remote control command is invalid or was not created just now, see the output of kitty for details'}
+            return None
         self_window: Window | None = None
         if window is not None:
             self_window = window
@@ -982,6 +1077,8 @@ class Boss:
             else:
                 if swid > 0:
                     self_window = self.window_id_map.get(swid)
+                elif isinstance(uid := pcmd.get('kitty_domain_window'), str):
+                    self_window = self.window_id_map.get(self.domains.window_id_for_uid(uid))
 
         # self_window is the window the command will act on as "self", for
         # commands received over sockets it is specified by the client
@@ -989,6 +1086,7 @@ class Boss:
         try:
             allowed_unconditionally = (
                 self.allow_remote_control == 'y'
+                or domain_has_remote_control
                 or (from_socket and not is_fd_peer and self.allow_remote_control in ('socket-only', 'socket'))
                 or (window and window.remote_control_allowed(pcmd, extra_data))
                 or (is_fd_peer and remote_control_allowed(pcmd, self.peer_data_map.get(peer_id), None, extra_data))
@@ -1048,7 +1146,7 @@ class Boss:
         return True
 
     def remote_cmd_permission_received(self, pcmd: dict[str, Any], window_id: int, peer_id: int, self_window: Window | None, choice: str) -> None:
-        from .remote_control import encode_response_for_peer, set_user_password_allowed
+        from .remote_control import send_response_to_peer, set_user_password_allowed
 
         response: RCResponse = None
         window = self.window_id_map.get(window_id)
@@ -1063,15 +1161,10 @@ class Boss:
             if choice == 'p':
                 set_user_password_allowed(pcmd['password'], True)
             response = self._execute_remote_command(pcmd, window, peer_id, self_window)
-        if window is not None and response is not None and not isinstance(response, AsyncResponse):
+        if peer_id:
+            send_response_to_peer(peer_id, response)
+        elif window is not None and response is not None and not isinstance(response, AsyncResponse):
             window.send_cmd_response(response)
-        if peer_id > 0:
-            if response is None:
-                send_data_to_peer(peer_id, b'')
-            elif isinstance(response, AsyncResponse):
-                send_data_to_peer(peer_id, b'', True)
-            else:
-                send_data_to_peer(peer_id, encode_response_for_peer(response))
 
     def _execute_remote_command(self, pcmd: dict[str, Any], window: Window | None = None, peer_id: int = 0, self_window: Window | None = None) -> RCResponse:
         from .remote_control import handle_cmd
@@ -1169,6 +1262,12 @@ class Boss:
                 return None
             raise
 
+    def domain_message_received(self, peer_id: int, data: bytes) -> None:
+        self.domains.on_message(peer_id, data)
+
+    def domain_connection_closed(self, peer_id: int) -> None:
+        self.domains.on_connection_closed(peer_id)
+
     def peer_message_received(self, msg_bytes: bytes, peer_id: int, is_remote_control: bool) -> bytes | bool | None:
         if peer_id > 0 and msg_bytes == b'peer_death':
             self.peer_data_map.pop(peer_id, None)
@@ -1207,8 +1306,15 @@ class Boss:
 
             startup_id = data['environ'].get('DESKTOP_STARTUP_ID', '')
             activation_token = data['environ'].get('XDG_ACTIVATION_TOKEN', '')
+            from .domain_startup import connect_args_in_cmdline, parse_connect_cmdline
+
+            connect_request: ConnectRequest | None = None
             try:
-                args, rest = parse_args(list(data['args'][1:]), result_class=CLIOptions)
+                if (connect_args := connect_args_in_cmdline(data['args'][1:])) is None:
+                    args, rest = parse_args(list(data['args'][1:]), result_class=CLIOptions)
+                else:
+                    args, connect_request = parse_connect_cmdline(connect_args)
+                    rest = []
             except BaseException as e:
                 self.show_error(_('Invalid single instance command received'), _('The command: {0} is invalid with error: {1}').format(data['args'], e))
                 return None
@@ -1235,19 +1341,11 @@ class Boss:
             from .child import process_env
 
             clean_env = process_env(data['environ'])
-            focused_os_window = os_window_id = 0
-            for session in create_sessions(opts, args, respect_cwd=True, env_when_no_session=clean_env):
-                if not session.has_non_background_processes:
-                    # background only do not create an OS Window
-                    from .launch import LaunchSpec, launch
+            wstate = window_state_from_cli(args.start_as)
+            notify_address = data.get('notify_on_os_window_death')
+            created: set[int] = set()
 
-                    for tab in session.tabs:
-                        for window in tab.windows:
-                            if window.is_background_process:
-                                assert isinstance(window.launch_spec, LaunchSpec)
-                                launch(get_boss(), window.launch_spec.opts, window.launch_spec.args)
-                    continue
-                wstate = args.start_as if args.start_as and args.start_as != 'normal' else None  # ty: ignore[redundant-condition]
+            def add_os_window(session: Session) -> int:
                 os_window_id = self.add_os_window(
                     session,
                     wclass=args.cls,
@@ -1259,8 +1357,6 @@ class Boss:
                     x=pos_x,
                     y=pos_y,
                 )
-                if session.focus_os_window:
-                    focused_os_window = os_window_id
                 global_opts = get_options()
                 if opts.background_opacity != global_opts.background_opacity:
                     self._set_os_window_background_opacity(os_window_id, opts.background_opacity)
@@ -1274,12 +1370,46 @@ class Boss:
                         tint=opts.background_tint,
                         tint_gaps=opts.background_tint_gaps,
                     )
-                if n := data.get('notify_on_os_window_death'):
-                    self.os_window_death_actions[os_window_id] = partial(self.notify_on_os_window_death, n)
-            if focused_os_window > 0:
-                focus_os_window(focused_os_window, True, activation_token)
-            elif activation_token and is_wayland() and os_window_id:
-                focus_os_window(os_window_id, True, activation_token)
+                if notify_address:
+                    self.os_window_death_actions[os_window_id] = partial(self.notify_on_os_window_death, notify_address)
+                created.add(os_window_id)
+                return os_window_id
+
+            def start_normally() -> None:
+                focused_os_window = os_window_id = 0
+                default_session = opts.startup_session if connect_request is not None else None
+                for session in create_sessions(opts, args, respect_cwd=True, env_when_no_session=clean_env, default_session=default_session):
+                    if not session.has_non_background_processes:
+                        # background only do not create an OS Window
+                        launch_background_processes(self, session)
+                        continue
+                    os_window_id = add_os_window(session)
+                    if session.focus_os_window:
+                        focused_os_window = os_window_id
+                if focused_os_window > 0:
+                    focus_os_window(focused_os_window, True, activation_token)
+                elif activation_token and is_wayland() and os_window_id:
+                    focus_os_window(os_window_id, True, activation_token)
+
+            if connect_request is None:
+                start_normally()
+            else:
+                from .domain_startup import StartupConnect
+
+                def on_connected(os_window_ids: list[int]) -> None:
+                    def notify(address: str, existing_action: Callable[[], None] | None) -> None:
+                        self.notify_on_os_window_death(address)
+                        if existing_action is not None:
+                            existing_action()
+
+                    if notify_address and not os_window_ids:
+                        self.notify_on_os_window_death(notify_address)
+                    for os_window_id in os_window_ids:
+                        if notify_address and os_window_id not in created:
+                            # it was already open and something else can also be waiting for it to close
+                            self.os_window_death_actions[os_window_id] = partial(notify, notify_address, self.os_window_death_actions.get(os_window_id))
+
+                StartupConnect(self, connect_request, add_os_window, start_normally, on_connected, activation_token, args.directory, args, opts).start()
         else:
             log_error('Unknown message received over single instance socket, ignoring')
         return None
@@ -1329,9 +1459,16 @@ class Boss:
 
     def on_child_death(self, window_id: int, child_died: bool, exit_status: int, close_requested: bool = False) -> None:
         prev_active_window = self.active_window
-        window = self.window_id_map.pop(window_id, None)
+        window = self.window_id_map.get(window_id)
         if window is None:
             return
+        if close_requested:
+            window.child.on_close_requested()
+        elif window.child.on_io_ended():
+            return
+        if window.child.wait_status is not None:
+            child_died, exit_status = True, window.child.wait_status
+        del self.window_id_map[window_id]
         window.child_died, window.child_exit_status = child_died, exit_status
         window.child_exit_code = os.waitstatus_to_exitcode(exit_status)
         with self.suppress_focus_change_events():
@@ -1384,7 +1521,10 @@ class Boss:
         else:
             window = q or self.active_window
         if window:
-            self.child_monitor.mark_for_close(window.id)
+            if not self.child_monitor.mark_for_close(window.id) and window.child.is_disconnected:
+                # as the child monitor would do, that is, later
+                window_id = window.id
+                add_timer(lambda timer_id: self.on_child_death(window_id, False, 0, True), 0, False)
 
     @ac('win', 'Close the currently active window')
     def close_window(self) -> None:
@@ -1747,7 +1887,7 @@ class Boss:
         if osw_id is not None:
             cocoa_minimize_os_window(osw_id)
 
-    def start(self, first_os_window_id: int, startup_sessions: Iterable[Session]) -> None:
+    def start(self, first_os_window_id: int, startup_sessions: Iterable[Session], create_windows: Callable[[int], None] | None = None) -> None:
         if not getattr(self, 'io_thread_started', False):
             self.child_monitor.start()
             self.io_thread_started = True
@@ -1759,6 +1899,8 @@ class Boss:
                 sess = create_sessions(get_options(), self.args, special_window=SpecialWindow([kitty_exe(), '+runpy', 'input()']))
                 self.startup_first_child(first_os_window_id, startup_sessions=tuple(sess))
                 self.launch_urls(*urls)
+            elif create_windows is not None:
+                create_windows(first_os_window_id)
             else:
                 self.startup_first_child(first_os_window_id, startup_sessions=startup_sessions)
 
@@ -2042,9 +2184,9 @@ class Boss:
 
     @property
     def active_session(self) -> str:
-        if t := self.active_tab:
-            return w.effective_session_name if (w := t.active_window) else t.created_in_session_name
-        return ''
+        # Not a truthiness test as a tab whose last window was just closed is falsy
+        t = self.active_tab
+        return '' if t is None else t.current_session_name
 
     @property
     def all_loaded_session_names(self) -> Iterator[str]:
@@ -2084,7 +2226,15 @@ class Boss:
         if (w := self.active_window) is not None and w.program_status and not is_modifier_key(ev.key):
             # the user pressing a key in the window means they have seen its finished or failed programs
             w.program_status_seen_by_user()
-        return self.mappings.dispatch_possible_special_key(ev)
+        if self.mappings.dispatch_possible_special_key(ev):
+            return True
+        if (w := self.active_window) is not None and w.child.is_disconnected:
+            w.child.on_key_while_disconnected(ev)
+            return True
+        if w is not None and w.child.is_read_only:
+            w.child.on_key_while_read_only(ev)
+            return True
+        return False
 
     def on_shortcut_key_release(self, ev: KeyEvent) -> bool:
         window = self.active_window
@@ -2659,9 +2809,8 @@ class Boss:
         if self.current_visual_select is not None and self.current_visual_select.os_window_id == os_window_id:
             self.cancel_current_visual_select()
         active_window = tm.active_window
-        windows = []
-        for tab in tm:
-            windows += list(tab)
+        # programs run in domains keep running
+        windows = [w for tab in tm for w in tab if not w.child.domain_address]
         msg, num_active_windows = self.close_windows_with_confirmation_msg(windows, active_window)
         q = get_options().confirm_os_window_close[0]
         num = num_active_windows if q < 0 else len(windows)
@@ -2713,17 +2862,27 @@ class Boss:
             self.mark_os_window_for_close(os_window_id, NO_CLOSE_REQUESTED)
 
     def on_os_window_closed(
-        self, os_window_id: int, x: int, y: int, viewport_width: int, viewport_height: int, was_maximized: bool, is_layer_shell: bool
+        self,
+        os_window_id: int,
+        x: int,
+        y: int,
+        viewport_width: int,
+        viewport_height: int,
+        was_maximized: bool,
+        was_fullscreen: bool,
+        is_layer_shell: bool,
     ) -> None:
         tm = self.os_window_map.pop(os_window_id, None)
         opts = get_options()
         if not is_layer_shell:
             if opts.remember_window_position and not is_wayland() and not self.os_window_map:
                 self.cached_values['window-pos'] = x, y
+                self.cached_values['monitor-geometry'] = glfw_get_monitor_geometry()
                 self.cached_values['monitor-workarea'] = glfw_get_monitor_workarea()
             self.cached_values['window-size'] = viewport_width, viewport_height
-            self.cached_values['window-state'] = 'maximized' if was_maximized else 'normal'
+            self.cached_values['window-state'] = 'fullscreen' if was_fullscreen else ('maximized' if was_maximized else 'normal')
         if tm is not None:
+            self.domains.on_os_window_closed(tm, x, y, viewport_width, viewport_height)
             tm.destroy(self.quit_close_event() if self.is_quitting else None)
         for window_id in tuple(w.id for w in self.window_id_map.values() if getattr(w, 'os_window_id', None) == os_window_id):
             self.window_id_map.pop(window_id, None)
@@ -2776,10 +2935,8 @@ class Boss:
     def quit(self, *args: Any) -> None:
         # A quit not requested by the OS or a signal is the result of the quit action
         cause = QUIT_CAUSE_ACTION if current_application_quit_cause() == QUIT_CAUSE_NONE else -1
-        windows = []
-        for q in self.os_window_map.values():
-            for qt in q:
-                windows += list(qt)
+        # programs run in domains keep running
+        windows = [w for q in self.os_window_map.values() for qt in q for w in qt if not w.child.domain_address]
         active_window = self.active_window
         msg, num_active_windows = self.close_windows_with_confirmation_msg(windows, active_window)
         x = get_options().confirm_os_window_close[0]
@@ -2908,28 +3065,63 @@ class Boss:
         with_wrap_markers: bool = False,
         pager: ScrollbackPager | None = None,
         kitten_args: Sequence[str] = (),
+        live_skip: int = -1,
+        live_tail: str | None = None,
+        live_until_cmd_finished: bool = False,
     ) -> Window | None:
         # pager: the scrollback pager, as given by Boss.scrollback_pager(), which tells what data can have
         # with_images: data places the images of window, see Window.as_text(), which are copied to the window of the pager
         # with_wrap_markers: data has the wrap markers of the rows of window, see Window.as_text()
         # kitten_args: arguments for the pager, if it is the pager kitten
         # title: the title of the window of the pager, that of window followed by (history), if empty
+        # live_skip: when not negative, the lines added to the history of window are appended to data, after the
+        # first live_skip of them, which are the rows of the screen data ends with, see LiveHistoryFeed
+        # live_tail: when not None, the lines added to the history of window are appended to data, which ends with
+        # this tail, the rows of the screen, replaced as they change, see LiveHistoryFeed
+        # live_until_cmd_finished: data is the output of the command running in window, which is live until it finishes
         if pager is None:
             pager = self.scrollback_pager()
-        provided = frozenset(name for name, present in (('images', with_images), ('wrap-markers', with_wrap_markers)) if present)
+        provided = frozenset(
+            name
+            for name, present in (
+                ('images', with_images),
+                ('wrap-markers', with_wrap_markers),
+                ('live', live_skip > -1 and live_tail is None),
+                ('live-tail', live_tail is not None),
+            )
+            if present
+        )
         cursor_line, cursor_column = (window.screen.cursor.y + 1, window.screen.cursor.x + 1) if report_cursor else (0, 0)
         title = title or _('{} (history)').format(window.title)
         cmd = scrollback_pager_cmdline(pager, input_line_number, cursor_line, cursor_column, provided, kitten_args, title)
         tab = self.active_tab
         if tab is not None:
             bdata = data.encode('utf-8') if isinstance(data, str) else data
+            stdin: bytes | StdinStream = bdata
+            feed: LiveHistoryFeed | None = None
+            if live_skip > -1 or live_tail is not None:
+                # the reader is added with data, before any more lines are added to the history
+                stdin = StdinStream(bdata)
+                reader_id = window.screen.live_history_subscribe(max(0, live_skip))
+                feed = LiveHistoryFeed(window.id, reader_id, stdin, live_tail, with_images, live_until_cmd_finished)
             # The pager kitten sets the title of its window, to that of the
             # file it shows, so the title is not an override for it
             override_title = None if pager.kitten_args_at else title
-            w = tab.new_special_window(
-                SpecialWindow(cmd, bdata, override_title, overlay_for=window.id, cwd=window.cwd_of_child, env=env_for_pager(provided)),
-                copy_colors_from=self.active_window,
-            )
+            try:
+                w = tab.new_special_window(
+                    SpecialWindow(cmd, stdin, override_title, overlay_for=window.id, cwd=window.cwd_of_child, env=env_for_pager(provided), text_from=window.id),
+                    copy_colors_from=self.active_window,
+                )
+            except BaseException:
+                # the reader of the history is not left reading, with no pager to read its lines
+                if feed is not None:
+                    feed.close()
+                raise
+            if feed is not None:
+                if w is None:
+                    feed.close()
+                else:
+                    feed.pager_window_id = w.id
             if w is not None and override_title is None:
                 # the title until the pager sets it, and if it resets it
                 w.default_title = w.child_title = title
@@ -2957,7 +3149,8 @@ class Boss:
             self.show_error(_('Cannot find editor'), _('Could not edit the file {0} because the editor {1} was not found.').format(path, editor_cmd[0]))
             return
         editor_cmd[0] = exe
-        self.new_os_window(*editor_cmd, path)
+        # Not new_os_window(), as the file is on this computer and must not be edited in a domain
+        self._new_os_window((*editor_cmd, path))
 
     def run_kitten_with_metadata(
         self,
@@ -3011,8 +3204,10 @@ class Boss:
         if w is not None and tab is not None:
             if not is_wrapped:
                 args[0:0] = [config_dir, kitten]
+            text_from = 0
             if input_data is None:
                 type_of_input = end_kitten.type_of_input
+                text_from = w.id if type_of_input else 0
                 q = type_of_input.split('-') if type_of_input else []
                 if not q:
                     data: bytes | None = None
@@ -3035,7 +3230,7 @@ class Boss:
             copts = common_opts_as_dict(get_options())
             env = {
                 'KITTY_COMMON_OPTS': json.dumps(copts),
-                'KITTY_CHILD_PID': str(w.child.pid),
+                'KITTY_CHILD_PID': str(w.child.pid or ''),
                 'OVERLAID_WINDOW_LINES': str(w.screen.lines),
                 'OVERLAID_WINDOW_COLS': str(w.screen.columns),
             }
@@ -3072,6 +3267,7 @@ class Boss:
                         cwd=cwd or CwdRequest(w).cwd_of_child or w.cwd_of_child,
                         overlay_for=None if floating is not None else w.id,
                         overlay_behind=end_kitten.has_ready_notification and floating is None,
+                        text_from=text_from,
                     ),
                     copy_colors_from=w,
                     remote_control_fd=remote_control_fd,
@@ -3267,11 +3463,14 @@ class Boss:
         )
 
     @ac('misc', 'Show an error message with the specified title and text')
-    def show_error(self, title: str, msg: str) -> None:
-        w = self.window_for_dispatch or self.active_window
+    def show_error(self, title: str, msg: str, window: Window | None = None) -> None:
+        w = window or self.window_for_dispatch or self.active_window
         if w:
             tab = w.tabref()
             if w is not None and tab is not None:
+                if not self.num_of_free_window_slots:  # showing the message needs a window
+                    log_error(f'{title}: {msg}')
+                    return
                 tab.new_special_window(self.create_special_window_for_show_error(title, msg, w.id), copy_colors_from=w)
 
     def show_custom_shader_errors(self) -> None:
@@ -3514,7 +3713,10 @@ class Boss:
             def doit(activation_token: str = '') -> None:
                 if activation_token:
                     extra_env['XDG_ACTIVATION_TOKEN'] = activation_token
-                open_url(url, program or get_options().open_url_with, cwd=cwd, extra_env=extra_env)
+                try:
+                    open_url(url, program or get_options().open_url_with, cwd=cwd, extra_env=extra_env)
+                except UnsafeURL as e:
+                    self.show_error(_('Unsafe URL'), str(e))
 
             if is_wayland():
                 run_with_activation_token(doit)
@@ -3540,6 +3742,7 @@ class Boss:
 
     def destroy(self) -> None:
         self.shutting_down = True
+        self.domains.save_layouts()
         self.child_monitor.shutdown_monitor()
         if self.first_window_exit_code is not None:
             # Report the pids reaped by the I/O thread after the last tick of
@@ -3704,7 +3907,7 @@ class Boss:
     prev_tab = previous_tab
 
     def process_stdin_source(
-        self, window: Window | None = None, stdin: str | None = None, copy_pipe_data: dict[str, Any] | None = None
+        self, window: Window | None = None, stdin: str | None = None, copy_pipe_data: dict[str, Any] | None = None, add_image_placements: bool = False
     ) -> tuple[dict[str, str] | None, bytes | None]:
         w = window or self.active_window
         if not w:
@@ -3715,7 +3918,7 @@ class Boss:
             add_wrap_markers = stdin.endswith('_wrap')
             if add_wrap_markers:
                 stdin = stdin[: -len('_wrap')]
-            stdin = data_for_at(w, stdin, add_wrap_markers=add_wrap_markers)
+            stdin = data_for_at(w, stdin, add_wrap_markers=add_wrap_markers, add_image_placements=add_image_placements)
             if stdin is not None:
                 pipe_data = w.pipe_data(stdin, has_wrap_markers=add_wrap_markers) if w else None
                 if pipe_data:
@@ -3745,7 +3948,8 @@ class Boss:
                 arg = q
             cmdline.append(arg)
         overlay_for = w.id if w and as_overlay else None
-        return SpecialWindow(cmd, input_data, cwd_from=cwd_from, overlay_for=overlay_for, env=env)
+        text_from = w.id if w and input_data is not None else 0
+        return SpecialWindow(cmd, input_data, cwd_from=cwd_from, overlay_for=overlay_for, env=env, text_from=text_from)
 
     def add_fd_based_remote_control(self, remote_control_passwords: dict[str, Sequence[str]] | None = None, initial_data: bytes = b'') -> socket.socket:
         local, remote = socket.socketpair()
@@ -3776,23 +3980,16 @@ class Boss:
         stdout: int | None = None,
         stderr: int | None = None,
     ) -> None:
-        env = env or None
-        if env:
-            env_ = default_env().copy()
-            env_.update(env)
-            env = env_
+        # As for windows, see Child.get_final_env(), the variables removed with env NAME are dropped
+        env = {k: v for k, v in (default_env() | (env or {})).items() if v is not DELETE_ENV_VAR}
         if cwd_from:
             with suppress(Exception):
                 cwd = cwd_from.cwd_of_child
 
         def add_env(key: str, val: str) -> None:
-            nonlocal env
-            if env is None:
-                env = default_env().copy()
             env[key] = val
 
         def doit(activation_token: str = '') -> None:
-            nonlocal env
             pass_fds: list[int] = []
             if allow_remote_control:
                 remote = self.add_fd_based_remote_control(remote_control_passwords)
@@ -3801,40 +3998,51 @@ class Boss:
                 add_env('KITTY_PUBLIC_KEY', self.encryption_public_key)
             if activation_token:
                 add_env('XDG_ACTIVATION_TOKEN', activation_token)
-            fds_to_close_on_launch_failure = list(pass_fds)
             if stdout is not None and stdout > -1:
                 pass_fds.append(stdout)
             if stderr is not None and stderr > -1 and stderr not in pass_fds:
                 pass_fds.append(stderr)
 
-            def run(stdin: int | None, stdout: int | None, stderr: int | None) -> None:
+            def run(stdin: int | None, stdout: int | None, stderr: int | None) -> bool:
                 try:
                     p = subprocess.Popen(cmd, env=env, cwd=cwd, preexec_fn=clear_handled_signals, pass_fds=pass_fds, stdin=stdin, stdout=stdout, stderr=stderr)
-                    if notify_on_death:
-                        self.background_process_death_notify_map[p.pid] = notify_on_death
-                        monitor_pid(p.pid)
                 except Exception as err:
-                    for fd in fds_to_close_on_launch_failure:
-                        with suppress(OSError):
-                            os.close(fd)
                     if notify_on_death:
-
-                        def callback(err: Exception, timer_id: int | None) -> None:
-                            notify_on_death(-1, err)
-
-                        add_timer(partial(callback, err), 0, False)
+                        report_failure(err)
                     else:
                         self.show_error(_('Failed to run background process'), _('Failed to run background process with error: {}').format(err))
+                    return False
+                if notify_on_death:
+                    try:
+                        monitor_pid(p.pid)
+                    except Exception as err:
+                        # it is running, only its death cannot be reported
+                        report_failure(err)
+                    else:
+                        self.background_process_death_notify_map[p.pid] = notify_on_death
+                        # otherwise Popen reaps the process when destroyed and its death is not reported
+                        p.returncode = 0
+                return True
+
+            def report_failure(err: Exception) -> None:
+                assert notify_on_death is not None
+
+                def callback(timer_id: int | None) -> None:
+                    notify_on_death(-1, err)
+
+                add_timer(callback, 0, False)
 
             r = subprocess.DEVNULL
             if stdin:
                 r, w = safe_pipe(False)
-                fds_to_close_on_launch_failure.append(w)
                 pass_fds.append(r)
             try:
-                run(r, stdout, stderr)
+                launched = run(r, stdout, stderr)
                 if stdin:
-                    thread_write(w, stdin)
+                    if launched:
+                        thread_write(w, stdin)
+                    else:
+                        os.close(w)
             finally:
                 if stdin:
                     os.close(r)
@@ -3900,7 +4108,13 @@ class Boss:
             cmd.append(arg)
         return SpecialWindow(cmd, stdin, cwd_from=cwd_from, launch_request=user_launch_request(launch_type, cwd_from))
 
-    def _new_tab(self, args: SpecialWindowInstance | Iterable[str], cwd_from: CwdRequest | None = None, as_neighbor: bool = False) -> Tab | None:
+    def _new_tab(
+        self,
+        args: SpecialWindowInstance | Iterable[str],
+        cwd_from: CwdRequest | None = None,
+        as_neighbor: bool = False,
+        inherit: Inheritance = Inheritance(),
+    ) -> Tab | None:
         special_window = None
         if isinstance(args, SpecialWindowInstance):
             special_window = args
@@ -3908,6 +4122,8 @@ class Boss:
             args = tuple(args)
             if args:
                 special_window = self.args_to_special_window(args, cwd_from=cwd_from, launch_type='tab')
+        if special_window is not None and inherit != Inheritance():
+            special_window = special_window._replace(inherit=inherit)
         if not self.os_window_map:
             self.add_os_window()
         tm = self.active_tab_manager
@@ -3915,19 +4131,19 @@ class Boss:
             os_window_id = self.add_os_window()
             tm = self.os_window_map.get(os_window_id)
         if tm is not None:
-            return tm.new_tab(special_window=special_window, cwd_from=cwd_from, as_neighbor=as_neighbor)
+            return tm.new_tab(special_window=special_window, cwd_from=cwd_from, as_neighbor=as_neighbor, inherit=inherit)
         return None
 
-    def _create_tab(self, args: list[str], cwd_from: CwdRequest | None = None) -> None:
+    def _create_tab(self, args: list[str], cwd_from: CwdRequest | None = None, inherit: Inheritance = Inheritance()) -> None:
         as_neighbor = False
         if args and args[0].startswith('!'):
             as_neighbor = 'neighbor' in args[0][1:].split(',')
             args = args[1:]
-        self._new_tab(args, as_neighbor=as_neighbor, cwd_from=cwd_from)
+        self._new_tab(args, as_neighbor=as_neighbor, cwd_from=cwd_from, inherit=inherit)
 
     @ac('tab', 'Create a new tab')
     def new_tab(self, *args: str) -> None:
-        self._create_tab(list(args))
+        self._create_tab(list(args), inherit=self.inheritance_for_new_window())
 
     @ac(
         'tab',
@@ -3942,11 +4158,12 @@ class Boss:
     def new_tab_with_wd(self, wd: str | list[str], str_is_multiple_paths: bool = False) -> None:
         if isinstance(wd, str):
             wd = wd.split(os.pathsep) if str_is_multiple_paths else [wd]
+        inherit = self.inheritance_for_new_window(has_local_cwd=True)
         for path in wd:
             special_window = SpecialWindow(None, cwd=path, launch_request=user_launch_request('tab'))
-            self._new_tab(special_window)
+            self._new_tab(special_window, inherit=inherit)
 
-    def _new_window(self, args: list[str], cwd_from: CwdRequest | None = None) -> Window | None:
+    def _new_window(self, args: list[str], cwd_from: CwdRequest | None = None, inherit: Inheritance = Inheritance()) -> Window | None:
         if not self.os_window_map:
             os_window_id = self.add_os_window()
             tm = self.os_window_map.get(os_window_id)
@@ -3964,18 +4181,26 @@ class Boss:
             args = args[1:]
             allow_remote_control = True
         if args:
-            w = tab.new_special_window(self.args_to_special_window(args, cwd_from=cwd_from), location=location, allow_remote_control=allow_remote_control)
+            sw = self.args_to_special_window(args, cwd_from=cwd_from)._replace(inherit=inherit)
+            w = tab.new_special_window(sw, location=location, allow_remote_control=allow_remote_control)
         else:
             w = tab.new_window(
-                cwd_from=cwd_from, location=location, allow_remote_control=allow_remote_control, launch_request=user_launch_request('window', cwd_from)
+                cwd_from=cwd_from,
+                location=location,
+                allow_remote_control=allow_remote_control,
+                launch_request=user_launch_request('window', cwd_from),
+                domain=inherit.domain,
+                domain_window=inherit.domain_window,
             )
         if cwd_from is not None and (sw := cwd_from.window):
             w.created_in_session_name = sw.effective_session_name
+        elif inherit.session_name:
+            w.created_in_session_name = inherit.session_name
         return w
 
     @ac('win', 'Create a new window')
     def new_window(self, *args: str) -> None:
-        self._new_window(list(args))
+        self._new_window(list(args), inherit=self.inheritance_for_new_window())
 
     @ac(
         'win',
@@ -4084,6 +4309,7 @@ class Boss:
             if (before := bg_before.get(w.id)) is not None:
                 w.on_background_maybe_changed(before)
             w.refresh(reload_all_gpu_data=True)
+        self.domains.on_config_reload()
         load_shader_programs.recompile_if_needed()
         self.monitor_desktop_session_if_needed()
 
@@ -4141,9 +4367,7 @@ class Boss:
         clear_caches()
 
     def safe_delete_temp_file(self, path: str) -> None:
-        if is_path_in_temp_dir(path):
-            with suppress(FileNotFoundError):
-                os.remove(path)
+        delete_temp_image_file(path)
 
     def is_ok_to_read_image_path(self, path: str) -> bool:
         return is_ok_to_read_image_path(path)
@@ -4412,6 +4636,7 @@ class Boss:
         callback: Callable[[_T | str | None], None],
         subtitle: str = '',
         hints_args: tuple[str, ...] | None = None,
+        window: Window | None = None,  # the window over which the list is shown, defaults to the active window
     ) -> Window | None:
         lines = [title, subtitle, ' '] if subtitle else [title, ' ']
         idx_map: list[_T | str | None] = []
@@ -4432,10 +4657,13 @@ class Boss:
         def done2(target_window_id: int, self: Boss) -> None:
             callback(ans)
 
+        from kittens.hints.main import CHOOSE_ENTRY_PROCESSOR
+
         q = self.run_kitten_with_metadata(
             'hints',
-            args=('--ascending', '--customize-processing=::import::kitty.choose_entry', '--window-title', title, *(hints_args or ())),
+            args=('--ascending', f'--customize-processing={CHOOSE_ENTRY_PROCESSOR}', '--window-title', title, *(hints_args or ())),
             input_data='\r\n'.join(lines).encode('utf-8'),
+            window=window,
             custom_callback=done,
             action_on_removal=done2,
         )
@@ -4444,6 +4672,89 @@ class Boss:
     @ac('session', 'Switch to the specified session, creating it if not already present. See :ref:`goto_session`.')
     def goto_session(self, *cmdline: str) -> None:
         goto_session(self, cmdline)
+
+    @ac(
+        'domain',
+        """
+        Connect to the programs running in a domain
+
+        Opens windows for the programs, arranged as they were when they were last used in
+        kitty. If nothing is running in the domain, a shell is started in it. If another
+        kitty is using them, the windows are read-only here, see :ref:`domain_read_only`. Without
+        arguments, the domain is chosen from a list, in which you can also choose to enter
+        the address of a domain that is not in it. For example::
+
+            # Choose from a list or enter an address
+            map f1 connect_domain
+            # Connect to the domain named work
+            map f2 connect_domain work
+            # Connect to a group in it, which is created if it does not exist
+            map f3 connect_domain work mail
+            # Take control, even if another kitty is using the windows
+            map f4 connect_domain --take-control work
+            # Only look at what is happening in it, without disturbing another kitty using it
+            map f5 connect_domain --read-only work
+
+        See :doc:`domains </kittens/daemon>` for details.
+        """,
+    )
+    def connect_domain(self, *args: str) -> None:
+        from .domain_connect import connect_domain
+
+        connect_domain(self, args)
+
+    def _active_domain_child(self) -> DomainChild | None:
+        w = self.window_for_dispatch or self.active_window
+        if w is not None and isinstance(w.child, DomainChild):
+            return w.child
+        self.ring_bell_if_allowed()
+        return None
+
+    @ac(
+        'domain',
+        """
+        Close all windows of the domain group of the active window, leaving the programs in them running
+
+        Use :ac:`connect_domain` to get the windows back.
+        """,
+    )
+    def detach_group(self) -> None:
+        if (c := self._active_domain_child()) is not None:
+            self.domains.detach(c.domain, c.domain_group)
+
+    @ac(
+        'domain',
+        """
+        Close all windows of a domain, leaving the programs in them running
+
+        Uses the domain of the active window, unless the name or address of another domain
+        is specified. Use :ac:`connect_domain` to get the windows back. For example::
+
+            map f1 detach_domain
+            map f2 detach_domain work
+        """,
+    )
+    def detach_domain(self, domain: str = '') -> None:
+        if domain:
+            try:
+                self.domains.detach(self.domains.get(address_of_domain(domain)))
+            except ValueError as err:
+                self.show_error(_('Invalid detach_domain action'), str(err))
+        elif (c := self._active_domain_child()) is not None:
+            self.domains.detach(c.domain)
+
+    @ac(
+        'domain',
+        """
+        Take control of the windows of the domain group of the active window
+
+        Only needed when the windows are read-only, because another kitty is using them. The
+        windows in the other kitty then become read-only.
+        """,
+    )
+    def take_control(self) -> None:
+        if (c := self._active_domain_child()) is not None:
+            c.domain.take_control(c.domain_group)
 
     @ac('session', 'Save the current kitty state as a session file. See :ref:`save_as_session`.')
     def save_as_session(self, *cmdline: str) -> None:
@@ -4486,26 +4797,87 @@ class Boss:
     def set_session(self, *args: str) -> None:
         self.remote_control('set-session', *args)
 
-    @ac('tab', 'Interactively select a tab to switch to')
-    def select_tab(self) -> None:
+    @ac(
+        'tab',
+        """
+        Interactively select a tab to switch to, from thumbnails of the other tabs in all OS windows
 
-        def chosen(ans: None | str | int) -> None:
-            if isinstance(ans, int):
-                for tab in self.all_tabs:
-                    if tab.id == ans:
-                        self.set_active_tab(tab)
+        The most recently used tabs are shown first, with the previously used one
+        selected. Type to search for tabs by title, working directory or running
+        program. Click on a window in a thumbnail to go directly to it. The popup
+        floats over the current tab. Its placement and appearance can be changed with
+        :code:`--float-spec` options, which take the same settings as
+        :option:`launch --float-spec`, for example::
 
-        def format_tab_title(tab: Tab) -> str:
-            w = 'windows' if tab.num_window_groups > 1 else 'window'
-            return f'{tab.name or tab.title} [{tab.num_window_groups} {w}]'
+            map f1 select_tab
+            map f2 select_tab --float-spec "size=60%x60% anchor=top offset=0,2"
 
-        w = self.window_for_dispatch or self.active_window
-        ct = w.tabref() if w else None
-        self.choose_entry(
-            'Choose a tab to switch to',
-            ((None, f'Current tab: {format_tab_title(t)}') if t is ct else (t.id, format_tab_title(t)) for t in self.all_tabs),
-            chosen,
+        See :doc:`/kittens/choose-window` for details.
+        """,
+    )
+    def select_tab(self, *args: str) -> None:
+        self._choose_window('tab', args)
+
+    @ac(
+        'win',
+        """
+        Interactively select a window to switch to, from thumbnails of the other windows in all tabs of all OS windows
+
+        Works like :ac:`select_tab`, and takes the same options, for example::
+
+            map f1 select_window
+            map f2 select_window --float-spec "size=60%x60%"
+
+        To select a window in the current tab using its number, use :ac:`focus_visible_window` instead.
+        """,
+    )
+    def select_window(self, *args: str) -> None:
+        self._choose_window('window', args)
+
+    def _choose_window(self, kind: Literal['tab', 'window'], args: tuple[str, ...]) -> None:
+        from .choose_window import collect_chooser_data
+        from .popups import parse_kitten_popup_args, popup_for_kitten
+
+        try:
+            specs, rest = parse_kitten_popup_args(args)
+            if rest:
+                raise ValueError(f'Unknown arguments: {" ".join(rest)}')
+            floating = popup_for_kitten('opacity=1', *(specs or ()))  # text showing through makes thumbnails hard to see
+        except ValueError as e:
+            self.show_error(_('Invalid select_{} arguments').format(kind), str(e))
+            return
+        data, thumbnails = collect_chooser_data(self, kind)
+        if not data['items']:
+            self.ring_bell_if_allowed()
+            return
+        chosen: dict[str, int] = {}
+
+        def done(result: dict[str, Any], target_window_id: int, boss: Boss) -> None:
+            chosen.update(result)
+
+        def switch(target_window_id: int, boss: Boss) -> None:
+            # Run after the popup is removed, as it keeps the focus in its tab
+            if window_id := chosen.get('window'):
+                self.set_active_window(window_id, switch_os_window_if_needed=True)
+            elif (tab := self.tab_for_id(chosen.get('tab', 0))) is not None:
+                if (w := tab.active_window) is not None:
+                    self.set_active_window(w, switch_os_window_if_needed=True)
+                elif (tm := tab.tab_manager_ref()) is not None:
+                    tm.set_active_tab(tab)
+
+        w = self.run_kitten_with_metadata(
+            'choose-window',
+            input_data=json.dumps(data),
+            window=self.window_for_dispatch,
+            custom_callback=done,
+            action_on_removal=switch,
+            floating=floating,
+            float_over_tab=True,
         )
+        if isinstance(w, Window):
+            # Given to the kitten when it is ready, see Window.handle_overlay_ready()
+            for image_id, t in thumbnails.items():
+                w.screen.add_image_for_kitten(image_id, t.width, t.height, t.rgba)
 
     @ac(
         'win',
@@ -4796,12 +5168,15 @@ class Boss:
         # notifying, so that programs are notified at most once, about the
         # final background. For the initial value the automatic theme is not
         # applied, so only windows with session color schemes can change.
-        bg_before = {w.id: w.background_state() for w in self.all_windows if w.session_color_schemes or not is_initial_value}
+        bg_before = {w.id: w.background_state() for w in self.all_windows if w.session_color_schemes or w.color_domain or not is_initial_value}
         try:
             theme_colors.on_system_color_scheme_change(appearance, is_initial_value, notify_on_bg_change=False)
             for w in self.all_windows:
+                if w.color_domain:
+                    w.apply_domain_colors(appearance, notify_on_bg_change=False)
                 if w.session_color_schemes:
                     w.apply_session_color_scheme(appearance, notify_on_bg_change=False)
+            self.domains.send_terminal_info()
         finally:
             # Notify even if applying the colors failed part way, as some
             # backgrounds may have already changed

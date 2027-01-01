@@ -11,6 +11,8 @@ parse_graphics_code(PS *self, uint8_t *parser_buf, const size_t parser_buf_pos) 
     enum PARSER_STATES { KEY, EQUAL, UINT, INT, FLAG, AFTER_VALUE , PAYLOAD };
     enum PARSER_STATES state = KEY, value_state = FLAG;
     GraphicsCommand g = {0};
+    g.handle_verb = self->handle_verb;
+    g.image_handle = self->image_handle;
     unsigned int i, code;
     uint64_t lcode;
     bool is_negative; (void)is_negative;
@@ -42,6 +44,7 @@ cell_y_offset='Y',
 z_index='z',
 cursor_movement='C',
 unicode_placement='U',
+sampling_mode='k',
 parent_id='P',
 parent_placement_id='Q',
 usage_hints='N',
@@ -84,6 +87,7 @@ case cell_y_offset: value_state = UINT; break;
 case z_index: value_state = INT; break;
 case cursor_movement: value_state = UINT; break;
 case unicode_placement: value_state = UINT; break;
+case sampling_mode: value_state = UINT; break;
 case parent_id: value_state = UINT; break;
 case parent_placement_id: value_state = UINT; break;
 case usage_hints: value_state = UINT; break;
@@ -129,7 +133,7 @@ case report_supported: value_state = FLAG; break;
 
             case transmission_type: {
                 g.transmission_type = parser_buf[pos++];
-                if (g.transmission_type != 'd' && g.transmission_type != 'f' && g.transmission_type != 's' && g.transmission_type != 't') {
+                if (g.transmission_type != 'F' && g.transmission_type != 'S' && g.transmission_type != 'T' && g.transmission_type != 'd' && g.transmission_type != 'f' && g.transmission_type != 's' && g.transmission_type != 't') {
                     REPORT_ERROR("Malformed GraphicsCommand control block, unknown flag value for transmission_type: 0x%x", (unsigned char)g.transmission_type);
                     return;
                 };
@@ -139,7 +143,7 @@ case report_supported: value_state = FLAG; break;
 
             case compressed: {
                 g.compressed = parser_buf[pos++];
-                if (g.compressed != 'z') {
+                if (g.compressed != 'p' && g.compressed != 's' && g.compressed != 'z') {
                     REPORT_ERROR("Malformed GraphicsCommand control block, unknown flag value for compressed: 0x%x", (unsigned char)g.compressed);
                     return;
                 };
@@ -190,7 +194,7 @@ case report_supported: value_state = FLAG; break;
                 READ_UINT;
 #define U(x) case x: g.x = code; break
                 switch(key) {
-                    U(format); U(more); U(id); U(image_number); U(placement_id); U(quiet); U(width); U(height); U(x_offset); U(y_offset); U(data_height); U(data_width); U(data_sz); U(data_offset); U(num_cells); U(num_lines); U(cell_x_offset); U(cell_y_offset); U(cursor_movement); U(unicode_placement); U(parent_id); U(parent_placement_id); U(usage_hints);
+                    U(format); U(more); U(id); U(image_number); U(placement_id); U(quiet); U(width); U(height); U(x_offset); U(y_offset); U(data_height); U(data_width); U(data_sz); U(data_offset); U(num_cells); U(num_lines); U(cell_x_offset); U(cell_y_offset); U(cursor_movement); U(unicode_placement); U(sampling_mode); U(parent_id); U(parent_placement_id); U(usage_hints);
                     default: break;
                 }
                 state = AFTER_VALUE;
@@ -237,9 +241,9 @@ case report_supported: value_state = FLAG; break;
             break;
     }
 
-    REPORT_VA_COMMAND("K s {sc sc sc sc sc sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI si si si ss#}", self->window_id, "graphics_command",
+    REPORT_VA_COMMAND("K s {sc sc sc sc sc sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI sI si si si ss#}", self->window_id, "graphics_command",
 "action", g.action, "delete_action", g.delete_action, "transmission_type", g.transmission_type, "compressed", g.compressed, "report_supported", g.report_supported,
-"format", (unsigned int)g.format, "more", (unsigned int)g.more, "id", (unsigned int)g.id, "image_number", (unsigned int)g.image_number, "placement_id", (unsigned int)g.placement_id, "quiet", (unsigned int)g.quiet, "width", (unsigned int)g.width, "height", (unsigned int)g.height, "x_offset", (unsigned int)g.x_offset, "y_offset", (unsigned int)g.y_offset, "data_height", (unsigned int)g.data_height, "data_width", (unsigned int)g.data_width, "data_sz", (unsigned int)g.data_sz, "data_offset", (unsigned int)g.data_offset, "num_cells", (unsigned int)g.num_cells, "num_lines", (unsigned int)g.num_lines, "cell_x_offset", (unsigned int)g.cell_x_offset, "cell_y_offset", (unsigned int)g.cell_y_offset, "cursor_movement", (unsigned int)g.cursor_movement, "unicode_placement", (unsigned int)g.unicode_placement, "parent_id", (unsigned int)g.parent_id, "parent_placement_id", (unsigned int)g.parent_placement_id, "usage_hints", (unsigned int)g.usage_hints,
+"format", (unsigned int)g.format, "more", (unsigned int)g.more, "id", (unsigned int)g.id, "image_number", (unsigned int)g.image_number, "placement_id", (unsigned int)g.placement_id, "quiet", (unsigned int)g.quiet, "width", (unsigned int)g.width, "height", (unsigned int)g.height, "x_offset", (unsigned int)g.x_offset, "y_offset", (unsigned int)g.y_offset, "data_height", (unsigned int)g.data_height, "data_width", (unsigned int)g.data_width, "data_sz", (unsigned int)g.data_sz, "data_offset", (unsigned int)g.data_offset, "num_cells", (unsigned int)g.num_cells, "num_lines", (unsigned int)g.num_lines, "cell_x_offset", (unsigned int)g.cell_x_offset, "cell_y_offset", (unsigned int)g.cell_y_offset, "cursor_movement", (unsigned int)g.cursor_movement, "unicode_placement", (unsigned int)g.unicode_placement, "sampling_mode", (unsigned int)g.sampling_mode, "parent_id", (unsigned int)g.parent_id, "parent_placement_id", (unsigned int)g.parent_placement_id, "usage_hints", (unsigned int)g.usage_hints,
 "z_index", (int)g.z_index, "offset_from_parent_x", (int)g.offset_from_parent_x, "offset_from_parent_y", (int)g.offset_from_parent_y,
 "", (char*)parser_buf, g.payload_sz);
 

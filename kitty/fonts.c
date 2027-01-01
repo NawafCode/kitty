@@ -1734,6 +1734,20 @@ render_filled_sprite(pixel *buf, unsigned num_glyphs, FontCellMetrics scaled_met
     } else memset(buf, 0xff, sizeof(buf[0]) * num_glyphs * scaled_metrics.cell_height * scaled_metrics.cell_width);
 }
 
+static unsigned
+inked_width(const pixel *canvas, unsigned width, unsigned height) {
+    unsigned ans = 0;
+    for (unsigned y = 0; y < height; y++, canvas += width) {
+        for (unsigned x = width; x > ans; x--) {
+            if (canvas[x - 1] & 0xff) {
+                ans = x;
+                break;
+            }
+        }
+    }
+    return ans;
+}
+
 static void
 apply_horizontal_alignment(
     pixel *canvas,
@@ -1751,7 +1765,8 @@ apply_horizontal_alignment(
 #else
     (void)was_colored;
 #endif
-    if (rf.subscale_n && rf.subscale_d && rf.align.horizontal && rf.subscale_n < rf.subscale_d) {
+    const bool align_subscaled = rf.subscale_n && rf.subscale_d && rf.align.horizontal && rf.subscale_n < rf.subscale_d;
+    if (align_subscaled) {
         delta = max_render_width - ri.rendered_width;
         if (rf.align.horizontal == 2) delta /= 2;
     } else if (center_glyph && num_glyphs && num_cells > 1 && ri.rendered_width < max_render_width) {
@@ -1759,23 +1774,11 @@ apply_horizontal_alignment(
         if (half > 1) delta = half;
     }
     delta -= ri.x;
+    // Ink can extend past the advance of a glyph, do not shift it off the canvas
+    if (align_subscaled && delta > 0) delta = MIN(delta, (int)(ri.canvas_width - inked_width(canvas, ri.canvas_width, canvas_height)));
     if (delta > 0) right_shift_canvas(canvas, ri.canvas_width, canvas_height, delta);
 }
 
-
-static unsigned
-inked_width(const pixel *canvas, unsigned width, unsigned height) {
-    unsigned ans = 0;
-    for (unsigned y = 0; y < height; y++, canvas += width) {
-        for (unsigned x = width; x > ans; x--) {
-            if (canvas[x - 1] & 0xff) {
-                ans = x;
-                break;
-            }
-        }
-    }
-    return ans;
-}
 
 static inline __attribute__((always_inline)) void
 render_group(
@@ -2873,6 +2876,11 @@ render_split_multicell_char(
     for (index_type k = 0; k < count; k++) line->render_cells[start + k].sprite_idx = render_cells[first->x + k].sprite_idx;
 }
 
+static bool
+cell_is_space(const CPUCell *c) {
+    return (!c->is_multicell || (c->width == 1 && c->scale == 1)) && (cell_is_char(c, ' ') || cell_is_char(c, 0x2002)); // space or en-space
+}
+
 static index_type
 level_stretch_end(const uint8_t *levels, index_type i, index_type xnum) {
     index_type end = i + 1;
@@ -3012,10 +3020,8 @@ render_line(
                 desired_cells = MIN(desired_cells, cell_cap_for_codepoint(first_ch));
 
                 unsigned int num_spaces = 0;
-                while (
-                    i + num_spaces + 1 < end &&
-                    (cell_is_char(line->cpu_cells + i + num_spaces + 1, ' ') || cell_is_char(line->cpu_cells + i + num_spaces + 1, 0x2002)) // space or en-space
-                    && num_spaces < MAX_NUM_EXTRA_GLYPHS_PUA && num_spaces + 1 < desired_cells) {
+                while (i + num_spaces + 1 < end && cell_is_space(line->cpu_cells + i + num_spaces + 1) && num_spaces < MAX_NUM_EXTRA_GLYPHS_PUA &&
+                       num_spaces + 1 < desired_cells) {
                     num_spaces++;
                     // We have a private use char followed by space(s), render it as a multi-cell ligature.
                     // Ensure the space cell uses the foreground color from the PUA cell.

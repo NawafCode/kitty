@@ -27,11 +27,12 @@ str_version: str = '.'.join(map(str, version))
 _plat = sys.platform.lower()
 is_macos: bool = 'darwin' in _plat
 is_freebsd: bool = 'freebsd' in _plat
+is_linux: bool = 'linux' in _plat
 is_running_from_develop: bool = False
 RC_ENCRYPTION_PROTOCOL_VERSION = '1'
 website_base_url = 'https://sw.kovidgoyal.net/kitty/'
 # kitten is the kitten executable of this kitty, see kitten_exe(), as in Go
-default_pager_for_help = ('kitten', 'pager', '--quit-if-one-screen', '--dump-on-exit')
+default_pager_for_help = ('kitten', 'pager', '--quit-if-one-screen', '--dump-on-exit=full')
 kitty_run_data: dict[str, Any] = getattr(sys, 'kitty_run_data', {})
 launched_by_launch_services = kitty_run_data.get('launched_by_launch_services', False)
 is_quick_access_terminal_app = kitty_run_data.get('is_quick_access_terminal_app', False)
@@ -108,7 +109,13 @@ def kitty_slangc_exe() -> str:
     return os.path.join(kitty_base_dir, name)
 
 
+# True when there is no usable config directory, so that a temporary one is used.
+# Other programs can write to it, even ones in sandboxes if they share /tmp
+config_dir_is_temporary = False
+
+
 def _get_config_dir() -> str:
+    global config_dir_is_temporary
     cdir = kitty_run_data.get('config_dir', '')
     if cdir:
         return str(cdir)
@@ -116,6 +123,7 @@ def _get_config_dir() -> str:
     import tempfile
 
     ans = tempfile.mkdtemp(prefix='kitty-conf-')
+    config_dir_is_temporary = True
 
     def cleanup() -> None:
         import shutil

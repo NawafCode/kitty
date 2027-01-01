@@ -3,6 +3,7 @@ package choose_files
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io/fs"
@@ -34,6 +35,7 @@ func (c CombinedScore) String() string {
 type ignore_file_with_prefix struct {
 	impl   ignorefiles.IgnoreFile
 	prefix string
+	is_git bool // the rules come from git and so apply only to their own repository
 }
 
 func (i *ignore_file_with_prefix) is_ignored(name string, ftype fs.FileMode) (ans bool, was_match bool) {
@@ -45,6 +47,7 @@ func (i *ignore_file_with_prefix) is_ignored(name string, ftype fs.FileMode) (an
 type ResultItem struct {
 	text         string
 	ftype        fs.FileMode
+	in_git_tree  bool  // the directory containing this item is in a git working tree
 	positions    []int // may be nil
 	score        CombinedScore
 	ignore_files []ignore_file_with_prefix
@@ -85,6 +88,8 @@ type FileSystemScanner struct {
 	respect_ignores, show_hidden bool
 	sort_by_last_modified        bool
 	max_depth                    uint64
+	// if set, used instead of global_gitignore
+	global_gitignore_for func(ignorefiles.GitRepository) ignorefiles.IgnoreFile
 
 	err error
 }
@@ -237,6 +242,43 @@ func as_lower(s string, output []byte) int {
 
 func accept_all(filename string) bool { return true }
 
+// The repository whose working tree is at dir. In worktrees and submodules .git
+// is a file that points to the git directory and worktrees additionally share
+// the common directory of the main repository. GitDir and CommonDir are empty
+// if they cannot be determined. The paths are not cleaned as that would resolve
+// .. incorrectly in the presence of symlinks.
+func (fss *FileSystemScanner) git_repository(dir, dot_git string, is_file bool) ignorefiles.GitRepository {
+	sep := string(os.PathSeparator)
+	worktree := utils.IfElse(dir == sep, dir, strings.TrimSuffix(dir, sep))
+	git_dir := dir + dot_git
+	if !is_file {
+		return ignorefiles.GitRepository{Worktree: worktree, GitDir: git_dir, CommonDir: git_dir}
+	}
+	read_path := func(path, prefix, relative_to string) (string, bool) {
+		data, err := fss.file_reader(path)
+		if err != nil {
+			return "", false
+		}
+		ans, found := strings.CutPrefix(strings.TrimRight(string(data), "\r\n"), prefix)
+		if !found || ans == "" {
+			return "", false
+		}
+		if !filepath.IsAbs(ans) {
+			ans = relative_to + sep + ans
+		}
+		return ans, true
+	}
+	git_dir, found := read_path(git_dir, "gitdir: ", strings.TrimSuffix(dir, sep))
+	if !found {
+		return ignorefiles.GitRepository{Worktree: worktree}
+	}
+	common_dir, found := read_path(git_dir+sep+"commondir", "", git_dir)
+	if !found {
+		common_dir = git_dir
+	}
+	return ignorefiles.GitRepository{Worktree: worktree, GitDir: git_dir, CommonDir: common_dir}
+}
+
 func (fss *FileSystemScanner) worker() {
 	defer func() {
 		fss.lock()
@@ -256,6 +298,7 @@ func (fss *FileSystemScanner) worker() {
 	}
 	dir := root_dir
 	var ignore_files []ignore_file_with_prefix
+	in_git_tree := false
 	base := ""
 	pos := &CollectionIndex{}
 	var arena []sortable_dir_entry
@@ -291,7 +334,7 @@ func (fss *FileSystemScanner) worker() {
 		sortable = sortable[:0]
 		ignoreable = ignoreable[:0]
 		ignore_files_copied := false
-		add_ignore_file_from_impl := func(impl ignorefiles.IgnoreFile) {
+		add_ignore_file_from_impl := func(impl ignorefiles.IgnoreFile, is_git bool) {
 			// we want ignore_files to be a copy as we dont want to
 			// change the underlying array of ignore_files as it is
 			// referenced by multiple ResultItems
@@ -301,13 +344,13 @@ func (fss *FileSystemScanner) worker() {
 				copy(n, ignore_files)
 				ignore_files = n
 			}
-			ignore_files = append(ignore_files, ignore_file_with_prefix{impl: impl})
+			ignore_files = append(ignore_files, ignore_file_with_prefix{impl: impl, is_git: is_git})
 		}
-		add_ignore_file := func(name string) {
-			if data, rerr := fss.file_reader(dir + name); rerr == nil {
+		add_ignore_file := func(path string, is_git bool) {
+			if data, rerr := fss.file_reader(path); rerr == nil {
 				impl := ignorefiles.NewGitignore()
 				if rerr = impl.LoadString(utils.UnsafeBytesToString(data)); rerr == nil && impl.Len() > 0 {
-					add_ignore_file_from_impl(impl)
+					add_ignore_file_from_impl(impl, is_git)
 				}
 			}
 		}
@@ -320,6 +363,7 @@ func (fss *FileSystemScanner) worker() {
 			return
 		}
 		has_git_ignore, has_dot_git, has_dot_ignore := false, false, false
+		dot_git_is_file := false
 		sort_order := 1
 		for i, e := range entries {
 			name := e.Name()
@@ -335,6 +379,8 @@ func (fss *FileSystemScanner) worker() {
 					has_dot_ignore = true
 				case ".gitignore":
 					has_git_ignore = true
+				case dot_git: // a file in git worktrees and submodules
+					has_dot_git, dot_git_is_file = true, true
 				}
 				if !fss.filter_func(name) {
 					continue
@@ -370,19 +416,30 @@ func (fss *FileSystemScanner) worker() {
 		}
 		if fss.respect_ignores {
 			if is_root && fss.global_ignore.Len() > 0 {
-				add_ignore_file_from_impl(fss.global_ignore)
+				add_ignore_file_from_impl(fss.global_ignore, false)
 			}
 			if has_dot_git {
-				if fss.global_gitignore.Len() > 0 {
-					add_ignore_file_from_impl(fss.global_gitignore)
+				in_git_tree = true
+				// git rules of an enclosing repository do not apply inside this one
+				ignore_files = utils.Filter(ignore_files, func(f ignore_file_with_prefix) bool { return !f.is_git })
+				repo := fss.git_repository(dir, dot_git, dot_git_is_file)
+				global_gitignore := fss.global_gitignore
+				if fss.global_gitignore_for != nil {
+					global_gitignore = fss.global_gitignore_for(repo)
 				}
-				add_ignore_file(filepath.Join(dot_git, "info", "exclude"))
-				if has_git_ignore {
-					add_ignore_file(".gitignore")
+				if global_gitignore != nil && global_gitignore.Len() > 0 {
+					add_ignore_file_from_impl(global_gitignore, true)
+				}
+				if repo.CommonDir != "" {
+					add_ignore_file(repo.CommonDir+string(os.PathSeparator)+filepath.Join("info", "exclude"), true)
 				}
 			}
+			// .gitignore files apply anywhere inside a working tree
+			if in_git_tree && has_git_ignore {
+				add_ignore_file(dir+".gitignore", true)
+			}
 			if has_dot_ignore {
-				add_ignore_file(".ignore")
+				add_ignore_file(dir+".ignore", false)
 			}
 		}
 		final_entries := sortable
@@ -403,6 +460,7 @@ func (fss *FileSystemScanner) worker() {
 			i.text = base + e.name
 			i.score.Set_index(idx)
 			i.ignore_files = ignore_files
+			i.in_git_tree = in_git_tree
 			idx++
 		}
 		listeners := fss.listeners
@@ -414,7 +472,8 @@ func (fss *FileSystemScanner) worker() {
 			}
 		}
 		ignore_files = nil
-		if relpath, ignf := fss.collection.NextDir(pos); relpath != "" {
+		if relpath, ignf, in_tree := fss.collection.NextDir(pos); relpath != "" {
+			in_git_tree = in_tree
 			base = relpath + string(os.PathSeparator)
 			// The scan is breadth first, so all remaining directories are at least this deep.
 			if fss.max_depth > 0 && uint64(strings.Count(base, string(os.PathSeparator))) >= fss.max_depth {
@@ -424,7 +483,8 @@ func (fss *FileSystemScanner) worker() {
 			if len(ignf) != 0 {
 				name := filepath.Base(relpath) + string(os.PathSeparator)
 				ignore_files = utils.Map(func(ignore_file ignore_file_with_prefix) ignore_file_with_prefix {
-					return ignore_file_with_prefix{impl: ignore_file.impl, prefix: ignore_file.prefix + name}
+					ignore_file.prefix += name
+					return ignore_file
 				}, ignf)
 			}
 		} else {
@@ -444,6 +504,7 @@ type FileSystemScorer struct {
 	sorted_results                  *SortedResults
 	on_results                      func(error, bool)
 	current_worker_wait             *sync.WaitGroup
+	cancel_worker                   context.CancelFunc
 	scorer                          *fzf.FuzzyMatcher
 	dir_reader                      func(path string) ([]fs.DirEntry, error)
 	file_reader                     func(path string) ([]byte, error)
@@ -464,7 +525,8 @@ func (fss *FileSystemScorer) lock()   { fss.mutex.Lock() }
 func (fss *FileSystemScorer) unlock() { fss.mutex.Unlock() }
 
 func (fss *FileSystemScorer) Start() {
-	on_results := make(chan bool)
+	// buffered so that a notification sent while results are being scored is not lost
+	on_results := make(chan bool, 1)
 	fss.is_complete.Store(false)
 	fss.keep_going.Store(true)
 	if fss.scanner == nil {
@@ -477,8 +539,8 @@ func (fss *FileSystemScorer) Start() {
 		}
 		if fss.global_gitignore != nil {
 			sc.global_gitignore = fss.global_gitignore
-		} else if ignore := ignorefiles.GlobalGitignore(); ignore != nil {
-			sc.global_gitignore = ignore
+		} else {
+			sc.global_gitignore_for = ignorefiles.NewGlobalGitignoreLoader(sc.file_reader)
 		}
 		if fss.global_ignore != nil {
 			sc.global_ignore = fss.global_ignore
@@ -493,20 +555,25 @@ func (fss *FileSystemScorer) Start() {
 	}
 	fss.current_worker_wait = &sync.WaitGroup{}
 	fss.current_worker_wait.Add(1)
-	go fss.worker(on_results, fss.current_worker_wait)
+	var ctx context.Context
+	ctx, fss.cancel_worker = context.WithCancel(context.Background())
+	go fss.worker(ctx, on_results, fss.current_worker_wait)
+}
+
+func (fss *FileSystemScorer) stop_worker() {
+	fss.keep_going.Store(false)
+	if fss.current_worker_wait != nil {
+		fss.cancel_worker()
+		fss.current_worker_wait.Wait()
+	}
 }
 
 func (fss *FileSystemScorer) Change_query(query string) {
 	if fss.query == query {
 		return
 	}
-	fss.keep_going.Store(false)
-	if fss.current_worker_wait != nil {
-		if fss.scanner != nil {
-			fss.scanner.Cancel()
-		}
-		fss.current_worker_wait.Wait()
-	}
+	// The scan is left running as its results do not depend on the query
+	fss.stop_worker()
 	fss.lock()
 	fss.query = query
 	fss.sorted_results.Clear()
@@ -515,13 +582,10 @@ func (fss *FileSystemScorer) Change_query(query string) {
 }
 
 func (fss *FileSystemScorer) change_scanner_setting(callback func()) {
-	fss.keep_going.Store(false)
-	if fss.current_worker_wait != nil {
-		if fss.scanner != nil {
-			fss.scanner.Cancel()
-		}
-		fss.current_worker_wait.Wait()
+	if fss.scanner != nil {
+		fss.scanner.Cancel()
 	}
+	fss.stop_worker()
 	fss.lock()
 	callback()
 	fss.sorted_results.Clear()
@@ -555,7 +619,7 @@ func (fss *FileSystemScorer) Change_sort_by_last_modified(val bool) {
 	}
 }
 
-func (fss *FileSystemScorer) worker(on_results chan bool, worker_wait *sync.WaitGroup) {
+func (fss *FileSystemScorer) worker(ctx context.Context, on_results chan bool, worker_wait *sync.WaitGroup) {
 	defer func() {
 		fss.is_complete.Store(true)
 		defer worker_wait.Done()
@@ -623,22 +687,28 @@ func (fss *FileSystemScorer) worker(on_results chan bool, worker_wait *sync.Wait
 	}
 
 	offset := &CollectionIndex{}
-	for range on_results {
-		if !fss.keep_going.Load() {
-			break
-		}
-		results := fss.scanner.Batch(offset)
-		if len(results) > 0 || fss.scanner.Error() != nil {
-			fss.on_results(handle_batch(results), false)
+	// score everything collected so far, a restarted worker can be far behind the scan
+	drain := func() {
+		for fss.keep_going.Load() && ctx.Err() == nil {
+			b := fss.scanner.Batch(offset)
+			if len(b) == 0 {
+				break
+			}
+			fss.on_results(handle_batch(b), false)
 		}
 	}
-	for fss.keep_going.Load() {
-		b := fss.scanner.Batch(offset)
-		if len(b) == 0 {
-			break
+	for scanning := true; scanning; {
+		drain()
+		select {
+		case <-ctx.Done():
+			return
+		case _, scanning = <-on_results:
 		}
-		fss.on_results(handle_batch(b), false)
+		if err := fss.scanner.Error(); err != nil {
+			fss.on_results(err, false)
+		}
 	}
+	drain()
 }
 
 func (fss *FileSystemScorer) Results() (ans *SortedResults, is_finished bool) {
@@ -649,6 +719,7 @@ func (fss *FileSystemScorer) Results() (ans *SortedResults, is_finished bool) {
 
 func (fss *FileSystemScorer) Cancel() {
 	fss.keep_going.Store(false)
+	fss.cancel_worker()
 	fss.scanner.Cancel()
 }
 

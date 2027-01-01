@@ -232,6 +232,9 @@ def pygeninclude(path: str) -> list[str]:
         runpy.run_path(path, run_name='__main__')
     except FileNotFoundError:
         raise
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            raise GenincludeError(f'Running the geninclude program: {path} failed with exit code: {e.code}')
     except Exception:
         import traceback
 
@@ -274,6 +277,23 @@ class Memory:
         if accumulate_bad_lines is None:
             accumulate_bad_lines = []
         self.accumulate_bad_lines = accumulate_bad_lines
+        # the variables included by the envinclude being processed
+        self.env_vars: list[str] = []
+        self.envinclude_depth = 0
+
+    @contextmanager
+    def envinclude(self) -> Generator[None]:
+        # A variable is included only once by an envinclude and the ones nested
+        # in it, but can be included again later
+        self.envinclude_depth += 1
+        try:
+            yield
+        finally:
+            self.envinclude_depth -= 1
+            if not self.envinclude_depth:
+                for name in self.env_vars:
+                    self.s.discard(os.path.normpath(name))
+                del self.env_vars[:]
 
     def seen(self, path: str) -> bool:
         key = os.path.normpath(path)
@@ -314,22 +334,32 @@ def parse_line(
         if key == 'globinclude':
             from pathlib import Path
 
-            vals = tuple(map(lambda x: str(os.fspath(x)), sorted(Path(base_path_for_includes).glob(val))))
+            base, pattern = base_path_for_includes, val
+            if os.path.isabs(val):
+                # Path.glob() only accepts relative patterns
+                base, pattern = os.sep, val.lstrip(os.sep)
+            try:
+                vals = tuple(str(x) for x in sorted(Path(base).glob(pattern)))
+            except ValueError as e:
+                log_error(f'Ignoring invalid globinclude pattern: {val!r} with error: {e}')
+                return
         elif key == 'envinclude':
             from fnmatch import fnmatchcase
 
-            for x in os.environ:
-                if fnmatchcase(x, val):
-                    with currently_parsing.set_file(f'<env var: {x}>'):
-                        _parse(
-                            NamedLineIterator(os.path.join(base_path_for_includes, ''), iter(os.environ[x].splitlines())),
-                            parse_conf_item,
-                            ans,
-                            memory,
-                            accumulate_bad_lines,
-                            effective_config_lines,
-                            allow_geninclude=allow_geninclude,
-                        )
+            with memory.envinclude():
+                for x in os.environ:
+                    if fnmatchcase(x, val) and not memory.seen(name := f'<env var: {x}>'):
+                        memory.env_vars.append(name)
+                        with currently_parsing.set_file(name):
+                            _parse(
+                                NamedLineIterator(os.path.join(base_path_for_includes, ''), iter(os.environ[x].splitlines())),
+                                parse_conf_item,
+                                ans,
+                                memory,
+                                accumulate_bad_lines,
+                                effective_config_lines,
+                                allow_geninclude=allow_geninclude,
+                            )
             return
         elif key == 'geninclude':
             if not allow_geninclude:

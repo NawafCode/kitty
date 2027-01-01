@@ -176,10 +176,25 @@ Variables that kitty sets when running child programs
    is running. Allows programs to tell kitty to reload its config by sending it
    the SIGUSR1 signal.
 
+.. envvar:: KITTY_DOMAIN
+
+   The address of the :doc:`domain </kittens/daemon>` the program is run in. Not set
+   for programs that are not run in a domain.
+
+.. envvar:: KITTY_DOMAIN_WINDOW
+
+   The id of the window the program is running in, in its :doc:`domain </kittens/daemon>`. Unlike
+   :envvar:`KITTY_WINDOW_ID` it remains the same when kitty is restarted.
+
+.. envvar:: KITTY_DOMAIN_PID
+
+   The process id of the daemon of the :doc:`domain </kittens/daemon>` the program is run in.
+
 .. envvar:: KITTY_PUBLIC_KEY
 
    A public key that programs can use to communicate securely with kitty using
-   the remote control protocol. The format is: :code:`protocol:key data`.
+   the remote control protocol. The format is: :code:`protocol:key data`. In a
+   :doc:`domain </kittens/daemon>` it works with every kitty instance that connects to it.
 
 .. envvar:: WINDOWID
 
@@ -211,7 +226,9 @@ Variables that kitty sets when running child programs
    Contains the path to the socket. Avoid the need to use :option:`kitten @ --to` when
    issuing remote control commands. Can also be a file descriptor of the form
    fd:num instead of a socket address, in which case, remote control
-   communication should proceed over the specified file descriptor.
+   communication should proceed over the specified file descriptor. In a
+   :doc:`domain </kittens/daemon>` it is instead set to a socket of the domain, see
+   :ref:`domain_remote_control`.
 
 .. envvar:: KITTY_PIPE_DATA
 

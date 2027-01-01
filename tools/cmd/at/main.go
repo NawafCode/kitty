@@ -272,6 +272,8 @@ func send_rc_command(io_data *rc_io_data) (err error) {
 	wid, err := strconv.Atoi(os.Getenv("KITTY_WINDOW_ID"))
 	if err == nil && wid > 0 {
 		io_data.rc.KittyWindowId = uint(wid)
+	} else {
+		io_data.rc.KittyDomainWindow = os.Getenv("KITTY_DOMAIN_WINDOW")
 	}
 	err = create_serializer(global_options.password, "", io_data)
 	if err != nil {
@@ -300,6 +302,12 @@ func send_rc_command(io_data *rc_io_data) (err error) {
 	return
 }
 
+// Remove the trailing whitespace from a password read from a file or stream,
+// including the carriage return of Windows line endings
+func trim_password(raw []byte) string {
+	return strings.TrimRight(string(raw), " \r\n\t")
+}
+
 func get_password(password string, password_file string, password_env string, use_password string) (ans password, err error) {
 	if use_password == "never" {
 		return
@@ -319,7 +327,7 @@ func get_password(password string, password_file string, password_env string, us
 				var q []byte
 				q, err = io.ReadAll(os.Stdin)
 				if err == nil {
-					ans.is_set, ans.val = true, strings.TrimRight(string(q), " \n\t")
+					ans.is_set, ans.val = true, trim_password(q)
 				}
 				ttyf, err := os.Open(tty.Ctermid())
 				if err == nil {
@@ -334,7 +342,7 @@ func get_password(password string, password_file string, password_env string, us
 				var q []byte
 				if q, err = io.ReadAll(f); err == nil {
 					ans.is_set = true
-					ans.val = string(q)
+					ans.val = trim_password(q)
 				}
 				f.Close()
 			}
@@ -345,7 +353,7 @@ func get_password(password string, password_file string, password_env string, us
 			}
 			q, err = os.ReadFile(password_file)
 			if err == nil {
-				ans.is_set, ans.val = true, strings.TrimRight(string(q), " \n\t")
+				ans.is_set, ans.val = true, trim_password(q)
 			} else {
 				if errors.Is(err, os.ErrNotExist) {
 					err = nil
@@ -369,10 +377,15 @@ func get_password(password string, password_file string, password_env string, us
 	return ans, nil
 }
 
-var all_commands []func(*cli.Command) *cli.Command = make([]func(*cli.Command) *cli.Command, 0, 64)
+type registered_command struct {
+	name  string
+	setup func(*cli.Command) *cli.Command
+}
 
-func register_at_cmd(f func(*cli.Command) *cli.Command) {
-	all_commands = append(all_commands, f)
+var all_commands = make([]registered_command, 0, 64)
+
+func register_at_cmd(name string, setup func(*cli.Command) *cli.Command) {
+	all_commands = append(all_commands, registered_command{name, setup})
 }
 
 func setup_global_options(cmd *cli.Command) (err error) {
@@ -402,7 +415,9 @@ func setup_global_options(cmd *cli.Command) (err error) {
 
 }
 
-func EntryPoint(tool_root *cli.Command) *cli.Command {
+// If args, the arguments after @, start with the name of a sub-command, optionally preceded by --to, only that
+// sub-command is added, as creating all of them is slow.
+func EntryPoint(tool_root *cli.Command, args ...string) *cli.Command {
 	at_root_command := tool_root.AddSubCommand(&cli.Command{
 		Name:             "@",
 		Usage:            "[global options] [sub-command] [sub-command options] [sub-command args]",
@@ -412,10 +427,21 @@ func EntryPoint(tool_root *cli.Command) *cli.Command {
 	})
 	add_rc_global_opts(at_root_command)
 
+	if len(args) > 1 && args[0] == "--to" {
+		args = args[2:]
+	} else if len(args) > 0 && strings.HasPrefix(args[0], "--to=") {
+		args = args[1:]
+	}
+	for _, reg := range all_commands {
+		if len(args) > 0 && reg.name == args[0] {
+			reg.setup(at_root_command)
+			return at_root_command
+		}
+	}
 	global_options_group := at_root_command.OptionGroups[0]
 
-	for _, reg_func := range all_commands {
-		c := reg_func(at_root_command)
+	for _, reg := range all_commands {
+		c := reg.setup(at_root_command)
 		clone := tool_root.AddClone("", c)
 		clone.Name = "@" + c.Name
 		clone.Hidden = true

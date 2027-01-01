@@ -74,7 +74,7 @@
 #define MOUSE_URXVT_MODE (1015 << 5)
 #define MOUSE_SGR_PIXEL_MODE (1016 << 5)
 
-// Save cursor (DECSC)
+// Save cursor (DECSC) when set, restore it (DECRC) when reset
 #define SAVE_CURSOR (1048 << 5)
 
 // Alternate screen buffer
@@ -108,6 +108,12 @@
 
 // Detailed reporting of mouse events, see the misc-protocol docs
 #define DETAILED_MOUSE_EVENTS (5523 << 5)
+
+// Enable/disable the input method (IME), compatible with the foot terminal
+#define IME_INPUT (737769 << 5)
+// The same mode as IME_INPUT, the IME open/close mode of RLogin, used by
+// terminals whose parameters cannot hold 737769, such as Ghostty
+#define IME_OPEN_CLOSE (8441 << 5)
 
 // Handle Ctrl-C/Ctrl-Z mode
 #define HANDLE_TERMIOS_SIGNALS (19997 << 5)

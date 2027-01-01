@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -104,6 +105,7 @@ func parse_mimeapps_list(path string) (ans mimeapps_list, err error) {
 	ans = mimeapps_list{defaults: map[string][]string{}, added: map[string][]string{}, removed: map[string][]string{}}
 	var current map[string][]string
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(nil, math.MaxInt) // lines can be of any length
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || line[0] == '#' {
@@ -166,9 +168,11 @@ func desktop_file_id(relpath string) string {
 func (db *AppDatabase) scan_applications() {
 	seen := utils.NewSet[string](512)
 	for dir_priority, base := range db.dirs.ApplicationDirs() {
-		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+		// The trailing separator makes WalkDir follow base if it is a symlink
+		root := base + utils.Sep
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
-				if path == base && errors.Is(err, fs.ErrNotExist) {
+				if path == root && errors.Is(err, fs.ErrNotExist) {
 					return fs.SkipDir
 				}
 				db.Errors = append(db.Errors, err)

@@ -267,7 +267,7 @@ func (h *Handler) draw_screen() (err error) {
 		matches, is_complete := h.get_results()
 		h.lp.SetWindowTitle(h.state.WindowTitle())
 		y := SEARCH_BAR_HEIGHT + utils.IfElse(h.state.DisplayTitle(), 1, 0)
-		footer_height, err := h.draw_footer()
+		footer_height, err := h.draw_footer(h.screen_size.height)
 		if err != nil {
 			return err
 		}
@@ -705,12 +705,12 @@ func (h *Handler) OnMouseEvent(event *loop.MouseEvent) (err error) {
 func (h *Handler) OnText(text string, from_key_event, in_bracketed_paste bool) (err error) {
 	switch h.state.screen {
 	case NORMAL:
-		if err = h.search_rl.OnText(text, from_key_event, in_bracketed_paste); err == nil {
+		if err = h.search_rl.OnText(text, from_key_event, in_bracketed_paste); err == nil && !in_bracketed_paste {
 			h.set_query(h.search_rl.AllText())
 			err = h.draw_screen()
 		}
 	case SAVE_FILE:
-		if err = h.rl.OnText(text, from_key_event, in_bracketed_paste); err == nil {
+		if err = h.rl.OnText(text, from_key_event, in_bracketed_paste); err == nil && !in_bracketed_paste {
 			err = h.draw_screen()
 		}
 	}
@@ -908,7 +908,12 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 			payload["current_filter"] = current_filter
 		}
 		if tui.RunningAsUI() {
-			fmt.Println(tui.KittenOutputSerializer()(payload))
+			s, serr := tui.KittenOutputSerializer()(payload)
+			if serr != nil {
+				rc, err = 1, serr
+				return
+			}
+			fmt.Println(s)
 		} else {
 			var m string
 			switch opts.OutputFormat {
@@ -1035,6 +1040,9 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	ds := lp.DeathSignalName()
 	if ds != "" {
 		fmt.Println("Killed by signal: ", ds)
+		// deferred functions are not run when killed
+		handler.graphics_handler.Cleanup()
+		calibre_cleanup()
 		lp.KillIfSignalled()
 		write_output(nil, true, "")
 		return 1, nil

@@ -8,10 +8,14 @@ import tempfile
 import time
 import unittest
 import zlib
+from base64 import standard_b64encode
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from io import BytesIO
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock, patch
 
 from kitty.fast_data_types import base64_decode, base64_encode, load_png_data, shm_unlink, shm_write
 
@@ -205,6 +209,102 @@ def make_send_command(screen):
 
 
 class TestGraphics(BaseTest):
+    def test_unverified_image_media(self):
+        # What is reported because of harden_graphics_protocol. Blocking is tested in graphics_tests.json
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b'abc')
+            f.flush()
+            path = standard_b64encode(f.name.encode()).decode()
+
+            def run(option, *commands):
+                s = self.create_screen(options={'harden_graphics_protocol': option})
+                ans = []
+                for cmd in commands:
+                    private = cmd[0] in '|+'  # the first and next chunks
+                    keys = cmd.lstrip('|+') + (',f=24,s=1,v=1' if 'p' not in cmd and cmd[0] != '+' else '')
+                    payload = (
+                        path if 't=f' in cmd and not private else standard_b64encode(b'ab' if 'm=1' in cmd else (b'c' if 'm=0' in cmd else b'abc')).decode()
+                    )
+                    start = f'\x1bP@kitty-image|tk|{"F" if cmd[0] == "+" else "f"}0123456789abcdef|' if private else '\x1b_G'
+                    s.callbacks.clear()
+                    parse_bytes(s, f'{start}{keys};{payload}\x1b\\'.encode())
+                    ans.append(s.callbacks.unverified_media)
+                return ans
+
+            both = ('warn-and-allow', 'warn-and-block')
+            for option in both + ('yes',):
+                with self.subTest(option=option):
+
+                    def t(*commands):
+                        self.ae([x for _, x in commands], run(option, *(c for c, _ in commands)))
+
+                    t(('a=T,i=1,t=f', 'f'), ('a=p,i=1', ''))
+                    t(('a=T,t=f', 'f'))
+                    # probing, with and without a=q
+                    t(('a=q,i=1,t=f', ''), ('i=2,t=f', ''), ('a=T,i=1', ''), ('a=T,i=2', ''), ('a=p,i=2', ''))
+                    # reported when displayed, once
+                    t(('i=1,t=f', ''), ('a=t,I=7,t=f', ''), ('a=p,i=1', 'f'), ('a=p,i=1', ''), ('a=p,I=7', 'f'), ('a=p,I=7', ''))
+                    t(('i=1,t=f', ''), ('a=p,i=1,U=1', 'f'))
+                    t(('a=p,i=3', ''))
+                    # frames
+                    t(('a=T,i=1', ''), ('a=f,i=1,t=f', 'f'))
+                    t(('i=1', ''), ('a=f,i=1,t=f', ''), ('a=p,i=1', 'f'))
+                    # data sent by the daemon of a domain
+                    t(('|a=T,i=1,t=f', 'f'), ('|a=T,i=1,t=F', ''), ('|a=q,i=1,t=f', ''))
+                    # in chunks, only the first of which has the medium
+                    first, last = '|a={},i=1,t=f,m=1', '+m=0'
+                    blocked = option != 'warn-and-allow'
+                    t((first.format('T'), 'f' if blocked else ''), (last, '' if blocked else 'f'))
+                    t(('a=T,i=1', ''), (first.format('f'), 'f' if blocked else ''), (last, '' if blocked else 'f'))
+                    t(('i=1', ''), (first.format('f'), ''), (last, ''), ('a=p,i=1', 'f'))
+                    # only the last ones are remembered when blocked
+                    n = 40
+                    got = run(option, *(f'i={i},t=f' for i in range(1, n)), 'a=p,i=1', f'a=p,i={n - 1}')
+                    self.ae(got[-2:], ['f' if option == 'warn-and-allow' else '', 'f'])
+            self.ae(run('no', 'a=T,i=1,t=f'), [''])
+
+    def test_unverified_image_medium_message(self):
+        from kitty.window import UNVERIFIED_IMAGE_BANNER_DURATION, Window
+
+        def report(option, *events, read_only=False, reload_with=''):
+            self.set_options({'harden_graphics_protocol': option})
+            now, banners, log = 0.0, [], []
+            w = SimpleNamespace(id=1, tab_id=2, os_window_id=3, unverified_image_reports=set(), unverified_image_checks={})
+            with (
+                patch('kitty.window.monotonic', lambda: now),
+                patch('kitty.window.show_window_banner', lambda *a: banners.append(a[3])),
+                patch('kitty.window.log_error', log.append),
+            ):
+                for after, medium, cmdline in events:
+                    now += after
+                    w.child = SimpleNamespace(is_read_only=read_only, foreground_cmdline=cmdline, foreground_processes=[{'cmdline': cmdline}])
+                    Window.on_unverified_image_medium(w, medium)
+                    if reload_with:
+                        self.set_options({'harden_graphics_protocol': reload_with})
+            return banners, log
+
+        later = UNVERIFIED_IMAGE_BANNER_DURATION + 1
+        viewer = ['/usr/bin/view\x1ber', 'a b']
+        banners, log = report('warn-and-block', (0, 't', viewer), (1, 't', ['other']), (1, 's', viewer), (later, 't', viewer), (later, 't', ['ssh', 'x']))
+        self.ae([x.partition(' ')[0] for x in banners], ['viewer:', 'viewer:', 'ssh:'])
+        self.assertIn('blocked', banners[0])
+        self.assertIn('t=t', banners[0])
+        self.assertIn("/usr/bin/viewer 'a b'", log[0])
+        self.assertIn('t=T', log[0])
+        # newlines cannot be used to forge log entries
+        banners, log = report('warn-and-block', (0, 'f', ['/usr/bin/a\nb', 'x\n[1.0] fake\r\u2028y']))
+        self.ae([len(x.splitlines()) for x in banners + log], [1, 1])
+        # changing the option reports again, but only once
+        banners, log = report('yes', *((later, 'f', viewer) for _ in range(3)), reload_with='warn-and-block')
+        self.ae((len(banners), len(log)), (1, 2))
+        banners, log = report('warn-and-allow', (0, 'f', []))
+        self.assertNotIn('blocked', banners[0])
+        banners, log = report('yes', (0, 'f', viewer))
+        self.ae((len(banners), len(log)), (0, 1))
+        self.ae(report('warn-and-block', (0, 'f', viewer), read_only=True), ([], []))
+        banners, log = report('warn-and-block', *((later, 'f', [str(i)]) for i in range(100)))
+        self.ae(len(log), 16)
+
     def test_shared_data(self):
         self.run_shared_tests('graphics_tests.json')
 
@@ -588,6 +688,33 @@ class TestGraphics(BaseTest):
         self.assertTrue(g.disk_cache.wait_for_write())
         self.assertGreater(g.disk_cache.end_of_data_offset(), 0)
 
+    def test_blank_images_are_not_written_to_disk(self):
+        s = self.create_screen()
+        dc = s.grman.disk_cache
+        size = 100 * 100 * 4
+
+        def private(verb, keys, payload=b''):
+            data = f'\x1bP@kitty-image|tk|{verb}{1:016x}|{keys}'.encode()
+            if payload:
+                data += b';' + standard_b64encode(payload)
+            parse_bytes(s, data + b'\x1b\\')
+            self.assertTrue(dc.wait_for_write())
+
+        private('b', 's=100,v=100,i=1,f=32')
+        self.ae((dc.total_size, dc.end_of_data_offset()), (size, 0))
+        private('n', 'i=1')
+        private('s', 'a=f,r=1,s=1,v=1,f=32', b'abcd')  # too small to be the first frame
+        self.ae(dc.end_of_data_offset(), 0)
+        private('s', 'a=f,r=1,s=100,v=100,f=32', b'x' * size)
+        self.ae((dc.total_size, dc.end_of_data_offset()), (size, size))
+        self.ae(s.grman.image_for_client_id(1)['data'], b'x' * size)
+
+        # a screen without a token accepts none
+        s.set_image_command_token('')
+        for token in ('', 'tk|'):
+            parse_bytes(s, f'\x1bP@kitty-image|{token}b{0:016x}|s=1,v=1,i=2,f=24\x1b\\'.encode())
+        self.assertIsNone(s.grman.image_for_client_id(2))
+
     def test_load_images_from_file_and_shm(self):
         s, g, pl, sl = load_helpers(self)
         random_data = byte_block(32 * 1024)
@@ -608,9 +735,55 @@ class TestGraphics(BaseTest):
         self.assertFalse(os.path.exists(f.name), f'Temp file at {f.name} was not deleted')
         with suppress(FileNotFoundError):
             f.close()
-        f = load_temp('')
-        self.assertTrue(os.path.exists(f.name), f'Temp file at {f.name} was deleted')
-        f.close()
+        # Files that are not temporary files of the protocol are not read with t=t
+        generic_error = 'EBADF:Failed to read image file'
+        with tempfile.TemporaryDirectory() as tdir:
+            other = os.path.join(tdir, 'other')
+            with open(other, 'wb') as of:
+                of.write(random_data)
+            # a link in a temporary directory to a file that is not in one
+            link = os.path.join(tdir, 'tty-graphics-protocol-link')
+            os.symlink('/etc/hosts', link)
+            for path in (other, link):
+                self.ae(pl(path, s=1, v=1, t='t'), generic_error, path)
+                self.assertTrue(os.path.lexists(path), f'{path} was deleted')
+
+        # The payload that the Python kittens use for t=F
+        from kittens.tui.images import verified_file_payload
+
+        with tempfile.NamedTemporaryFile() as vf:
+            vf.write(random_data), vf.flush()
+            sl(verified_file_payload(vf.name).decode(), s=1024, v=8, t='F', expecting_data=random_data)
+
+        # The system id, the same cases are used to test the Go version
+        from kitty.machine_id import system_id, system_id_for
+
+        mid, boot_id = '0123456789abcdef0123456789abcdef', '11111111-2222-3333-4444-555555555555'
+        self.ae(system_id_for(mid, boot_id), '110bdfcc00c3d3f5d29fea619c6cacf7e75f4ae3a3d99dd1ef2474e205ebf029')
+        self.ae(system_id_for(mid, None), '93b415e6bef2d88185abf43372a07e91d172e10d783b501ffba9a622513e3f19')
+        for x in ((mid, ''), ('', boot_id), ('', None), ('uninitialized', boot_id)):
+            self.ae(system_id_for(*x), '', x)
+        self.ae(len(system_id()), 64)
+
+        # The path of a temporary file can be changed after it is resolved, so
+        # no symlinks are followed when opening or removing it
+        from kitty.utils import delete_temp_image_file, open_temp_image_file
+
+        with tempfile.TemporaryDirectory() as tdir:
+            link = os.path.join(tdir, 'tty-graphics-protocol-link')
+            os.symlink('/etc/hosts', link)
+            real_dir = os.path.join(tdir, 'real')
+            os.mkdir(real_dir)
+            victim = os.path.join(real_dir, 'tty-graphics-protocol-victim')
+            open(victim, 'wb').close()
+            dir_link = os.path.join(tdir, 'dir-link')
+            os.symlink(real_dir, dir_link)
+            with patch('os.path.realpath', lambda path, **kw: os.fspath(path)):
+                self.ae(open_temp_image_file(link), -1)
+                delete_temp_image_file(os.path.join(dir_link, os.path.basename(victim)))
+                self.assertTrue(os.path.exists(victim), 'A file was removed via a symlink')
+            delete_temp_image_file(victim)
+            self.assertFalse(os.path.exists(victim))
 
         # Test loading from POSIX SHM
         name = '/kitty-test-shm'
@@ -1232,6 +1405,71 @@ class TestGraphics(BaseTest):
         check(0)
         check(4)
 
+    def test_launch_stdin_image_placements(self):
+        from kitty.boss import Boss
+        from kitty.launch import launch, parse_launch_args
+        from kitty.window import Window
+
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=5, scrollback=10)
+
+        def mark(which: str) -> None:
+            parse_bytes(s, f'\x1b]133;{which}\x1b\\'.encode())
+
+        mark('A'), s.draw('$ cmd'), s.carriage_return(), s.linefeed(), mark('C')
+        put_image(s, 10, 20, id=1, cursor_movement=1)
+        s.carriage_return(), s.linefeed(), mark('D'), mark('A')
+        source = SimpleNamespace(id=1, screen=s, child=None)
+        for name in ('as_text', 'cmd_output', 'pipe_data'):
+            setattr(source, name, partial(getattr(Window, name), source))
+        new_window = Mock(creation_spec=None)
+        tab = Mock()
+        boss = Mock(active_window=source, active_window_for_cwd=source, active_tab=tab)
+        boss.process_stdin_source = partial(Boss.process_stdin_source, boss)
+        change_source = b''
+
+        def create_window(**kw: object) -> Mock:
+            parse_bytes(s, change_source)  # as when creating the window resizes the source window
+            new_window.screen = self.create_screen(10, 5, scrollback=10, cell_width=cw, cell_height=ch)
+            return new_window
+
+        tab.new_window.side_effect = create_window
+
+        def run(*args: str) -> tuple[bytes, int]:
+            spec = parse_launch_args(['--stdin-add-image-placements', *args, 'prog'])
+            with patch('kitty.launch.tab_for_window', return_value=tab):
+                launch(boss, spec.opts, spec.args)
+            screen = new_window.screen
+            screen.receive_images_for_pager()
+            return tab.new_window.call_args.kwargs['stdin'] or b'', screen.grman.image_count
+
+        def check(expected: bool, source_name: str) -> None:
+            stdin, num_images = run(f'--stdin-source={source_name}', '--stdin-add-formatting')
+            self.ae((b'\x1b_Ga=p' in stdin, num_images), (expected, int(expected)), source_name)
+
+        for source_name in ('@screen_scrollback', '@last_cmd_output', '@first_cmd_output_on_screen'):
+            check(True, source_name)
+        # scroll the output into the history and visit it
+        parse_bytes(s, b'\r\n' * 5)
+        self.assertTrue(s.scroll_to_prompt(-2))
+        check(True, '@last_visited_cmd_output')
+        check(False, '@screen')
+        check(False, '@alternate_scrollback')
+        parse_bytes(s, b'\x1b[?1049h')
+        check(False, '@screen_scrollback')
+        check(False, '@last_cmd_output')
+        # the other screen is then the main one
+        check(True, '@alternate_scrollback')
+        parse_bytes(s, b'\x1b[?1049l')
+        for args in (('--stdin-source=@screen_scrollback',), ('--stdin-add-formatting', '--type=background')):
+            with self.assertRaises(ValueError):
+                run(*args)
+        # the image is pushed out of the history while the window is created
+        change_source = b'\r\n' * 30
+        check(True, '@screen_scrollback')
+        # the source window no longer places it
+        self.ae(s.images_for_pager().image_count, 0)
+
     def test_scrollback_pager_cmdline(self):
         from kitty.scrollback_pager import KNOWN_FEATURES, parse_scrollback_pager, scrollback_pager_cmdline
 
@@ -1296,6 +1534,123 @@ class TestGraphics(BaseTest):
         self.assertIsNone(d.grman.image_for_client_id(7))
         parse_bytes(d, text.replace('\n', '\r\n').encode())
         self.ae(len(layers(d)), 2)
+
+    def test_images_for_kittens(self):
+        s = self.create_screen()
+        a, b = bytes(range(24)), bytes(range(100, 116))
+        s.add_image_for_kitten(1, 1, 1, b'1234')
+        s.add_image_for_kitten(1, 3, 2, a)  # replaces the previous one
+        s.add_image_for_kitten(2, 2, 2, b)
+        for args in ((0, 1, 1, b'1234'), (3, 1, 1, b'123'), (3, 0, 1, b''), (3, 10001, 1, b'1234' * 10001)):
+            self.assertRaises(ValueError, s.add_image_for_kitten, *args)
+        self.ae(s.grman.image_count, 0)
+        # entering the alternate screen clears it, the images are given to the kitten after that
+        parse_bytes(s, b'\x1b[?1049h')
+        self.assertTrue(s.receive_images_for_pager())
+        self.assertFalse(s.receive_images_for_pager())
+        self.ae(s.grman.image_count, 2)
+        for image_id, width, height, data in ((1, 3, 2, a), (2, 2, 2, b)):
+            img = s.grman.image_for_client_id(image_id)
+            self.ae((img['width'], img['height'], img['data']), (width, height, data))
+        parse_bytes(s, b'\x1b_Ga=p,i=2,q=2\x1b\\')
+        self.ae(len(s.grman.update_layers(0, -1, 1, 0.1, 0.1, s.columns, s.lines, 10, 20)), 1)
+
+    def test_failed_scrollback_pager_copy_does_not_change_the_used_storage(self):
+        s, d = self.create_screen(), self.create_screen()
+
+        def transmit(screen, image_id):
+            parse_bytes(screen, f'\x1b_Ga=T,f=24,i={image_id},s=4,v=3,q=2;'.encode() + base64_encode(b'x' * 36) + b'\x1b\\')
+
+        transmit(s, 1)
+        transmit(d, 2)
+        # there is room for two images in d
+        d.grman.storage_limit = 72
+        s.grman.disk_cache.clear()  # so that the data of the image cannot be copied
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_count, 1)
+        transmit(d, 3)
+        transmit(d, 4)
+        self.ae(d.grman.image_count, 2)
+
+    def test_images_for_scrollback_pager_keep_clamped_sampling(self):
+        from kitty.window import as_text
+
+        s = self.create_screen(10, 5, scrollback=10, cell_width=10, cell_height=20)
+        parse_bytes(s, b'\x1b_Ga=T,f=24,i=1,s=1,v=1,C=1,k=1;AAAA\x1b\\\r\n\x1b_Ga=T,f=24,i=2,s=1,v=1,C=1;AAAA\x1b\\')
+        text = as_text(s, as_ansi=True, add_history=True, add_placements=True)
+        placements = [x.partition('\x1b')[0] for x in text.split('\x1b_Ga=p,')[1:]]
+        self.ae([x.rpartition(',')[2] for x in placements], ['k=1', 'z=0'], repr(text))
+
+    def test_images_for_scrollback_pager_replace_those_with_their_ids(self):
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=5, scrollback=10)
+        put_image(s, 30, 40, id=1, cursor_movement=1)
+        d, _, _, put_in_pager, *_ = put_helpers(self, cw, ch, cols=10, lines=5, scrollback=10)
+        put_in_pager(d, 50, 60, id=1, cursor_movement=1)
+        put_in_pager(d, 70, 80, id=2, cursor_movement=1)
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        self.assertTrue(d.grman.client_id_index_is_valid())
+        self.ae(d.grman.image_count, 2)
+        self.ae(d.grman.image_for_client_id(1)['width'], 30)
+        parse_bytes(d, b'\x1b_Ga=d,d=I,i=1\x1b\\')
+        self.assertIsNone(d.grman.image_for_client_id(1))
+        self.ae(d.grman.image_count, 1)
+        self.assertTrue(d.grman.client_id_index_is_valid())
+
+    def test_images_for_live_scrollback_pager(self):
+        # The lines added to the history while a live scrollback pager runs
+        # place their images, which are added to those of the pager, see
+        # LiveHistoryFeed
+        cw, ch = 10, 20
+        s, dx, dy, put_image, put_ref, layers, rect_eq = put_helpers(self, cw, ch, cols=10, lines=3, scrollback=10)
+        put_image(s, 10, 20, no_id=True, cursor_movement=1)
+        put_image(s, 30, 40, id=1, cursor_movement=1)
+        r = s.live_history_subscribe()
+        d = self.create_screen(10, 3, scrollback=10, cell_width=cw, cell_height=ch)
+        d.copy_images_for_pager(s)
+        self.assertTrue(d.receive_images_for_pager())
+        self.ae(d.grman.image_count, 2)
+        parse_bytes(s, b'\r\n')
+        put_image(s, 50, 60, id=7, cursor_movement=1)
+        parse_bytes(s, b'\r\n\r\n\r\n')
+        data, _ = s.live_history_read(r, True)
+        # the image without an id keeps the id after the largest client id
+        # there was, as the text the pager has places it with it
+        self.ae(data.count(b'\x1b_Ga=p'), 3)
+        self.assertIn(b',i=2,', data)
+        self.assertIn(b',i=7,', data)
+        put_image(s, 70, 80, id=1)
+        d.copy_images_for_pager(s, True)
+        # the images that the pager has are not copied again, the one that
+        # replaced one with the same id replaces its copy
+        self.ae(d.grman.image_count, 3)
+        self.ae({i: d.grman.image_for_client_id(i)['width'] for i in (1, 2, 7)}, {1: 70, 2: 10, 7: 50})
+        parse_bytes(s, b'\r\n')
+        put_image(s, 90, 100, id=8)
+        data, _ = s.live_history_read(r)
+        self.assertNotIn(b'\x1b_G', data)
+        # the images are added to those to be given to a pager that is not ready yet
+        d = self.create_screen(10, 3, scrollback=10, cell_width=cw, cell_height=ch)
+        d.copy_images_for_pager(s)
+        put_image(s, 110, 120, id=9)
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_count, 0)
+        self.assertTrue(d.receive_images_for_pager())
+        self.ae(d.grman.image_count, 5)
+        self.ae(d.grman.image_for_client_id(9)['width'], 110)
+        # an image given the id of the copy of an image without an id replaces
+        # that copy, the image without an id is copied with the id it then has
+        put_image(s, 130, 140, no_id=True)
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_for_client_id(10)['width'], 130)
+        put_image(s, 150, 160, id=10)
+        d.copy_images_for_pager(s, True)
+        self.assertTrue(d.grman.client_id_index_is_valid())
+        self.ae({i: d.grman.image_for_client_id(i)['width'] for i in (10, 11)}, {10: 150, 11: 130})
+        before = d.grman.image_count
+        d.copy_images_for_pager(s, True)
+        self.ae(d.grman.image_count, before)
 
     def test_images_for_scrollback_pager_in_tabs(self):
         # An image that starts in the cells a tab moves the cursor over is

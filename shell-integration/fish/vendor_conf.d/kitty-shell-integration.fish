@@ -5,13 +5,16 @@
 # In particular, if the original XDG_DATA_DIRS does not exist, it needs to be removed.
 if set -q KITTY_FISH_XDG_DATA_DIR
     if set -q XDG_DATA_DIRS
-        set --global --export --path XDG_DATA_DIRS "$XDG_DATA_DIRS"
-        if set --local index (contains --index "$KITTY_FISH_XDG_DATA_DIR" $XDG_DATA_DIRS)
-            set --erase --global XDG_DATA_DIRS[$index]
-            test -n "$XDG_DATA_DIRS" || set --erase --global XDG_DATA_DIRS
-        end
-        if set -q XDG_DATA_DIRS
-            set --global --export --unpath XDG_DATA_DIRS "$XDG_DATA_DIRS"
+        # XDG_DATA_DIRS is a path variable by default in fish >= 4.10 and a normal variable in older versions, and the
+        # user can change that. So edit a copy and assign without --path/--unpath, which keeps the type unchanged.
+        set --local --path data_dirs "$XDG_DATA_DIRS"
+        if set --local index (contains --index -- "$KITTY_FISH_XDG_DATA_DIR" $data_dirs)
+            set --erase data_dirs[$index]
+            if test -n "$data_dirs"
+                set --global --export XDG_DATA_DIRS "$data_dirs"
+            else
+                set --erase --global XDG_DATA_DIRS
+            end
         end
     end
     set --erase KITTY_FISH_XDG_DATA_DIR
@@ -132,7 +135,9 @@ function __ksi_schedule --on-event fish_prompt -d "Setup kitty integration after
         # An executed program could change cwd and report the changed cwd, so also report cwd at each new prompt
         function __update_cwd_osc --on-variable PWD --on-event fish_prompt -d "Report PWD changes to kitty"
             status is-command-substitution
-            or echo -en "\e]7;kitty-shell-cwd://$hostname$PWD\a"
+            # control characters would end the escape code, letting a directory name send others
+            or string match -qr '[[:cntrl:]]' -- "$PWD"
+            or builtin printf '\e]7;kitty-shell-cwd://%s%s\a' "$hostname" "$PWD"
         end
         __update_cwd_osc
     end

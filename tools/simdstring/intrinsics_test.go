@@ -69,6 +69,7 @@ func check_all(t *testing.T, haystack []byte, a, b byte) {
 			{"NotIndexByteString", s.not_index_byte_string(text, a), i.not_index_byte_string(text, a)},
 			{"NotIndexByte2", s.not_index_byte2(haystack, a, b), i.not_index_byte2(haystack, a, b)},
 			{"NotIndexByte2String", s.not_index_byte2_string(text, a, b), i.not_index_byte2_string(text, a, b)},
+			{"IndexBytePair", s.index_byte_pair(haystack, a, b), i.index_byte_pair(haystack, a, b)},
 		} {
 			if r.actual != r.expected {
 				t.Helper()
@@ -179,7 +180,7 @@ func TestSIMDStringOpsAllVectorSizes(t *testing.T) {
 	for _, sz := range sizes {
 		t.Run(fmt.Sprintf("vector_size=%d", sz), func(t *testing.T) {
 			t.Parallel()
-			cmd := exec.Command(os.Args[0], "-test.run=^TestSIMDStringOps$", "-test.count=1")
+			cmd := exec.Command(os.Args[0], "-test.run=^(TestSIMDStringOps|TestIndexBytePair|TestIndexDifference)$", "-test.count=1")
 			// The leading + allows using a size even if the CPU does not
 			// support every operation in the simd package at that size
 			cmd.Env = append(os.Environ(), fmt.Sprintf("GODEBUG=simd=+%d", sz*8), fmt.Sprintf("%s=%d", vector_size_env_var, sz))
@@ -214,5 +215,68 @@ func TestSIMDDispatch(t *testing.T) {
 	}
 	if Have128bit && VectorSize != simd_vector_size() {
 		t.Fatalf("VectorSize: %d != %d", VectorSize, simd_vector_size())
+	}
+}
+
+func TestIndexBytePair(t *testing.T) {
+	t.Parallel()
+	impls := append([]*impl_set{scalar_impl()}, get_impls_to_test()...)
+	check := func(data []byte) {
+		expected := bytes.Index(data, []byte("ab"))
+		for _, i := range impls {
+			if actual := i.index_byte_pair(data, 'a', 'b'); actual != expected {
+				t.Fatalf("%s failed in %q: expected: %d != actual: %d at vector size: %d", i.name, data, expected, actual, simd_vector_size())
+			}
+		}
+	}
+	// Sizes around multiples of the vector size, with the pair at every
+	// position, including straddling two vectors, amid lone a and b bytes
+	buf, _ := aligned_slice(512, 64)
+	for size := range 200 {
+		for _, offset := range []int{0, 1, 63} {
+			data := buf[offset : offset+size]
+			for _, filler := range []byte{'.', 'a', 'b'} {
+				memset(data, filler)
+				check(data)
+				for pos := range max(0, size-1) {
+					copy(data[pos:], "ab")
+					check(data)
+					data[pos], data[pos+1] = filler, filler
+				}
+			}
+		}
+	}
+}
+
+func TestIndexDifference(t *testing.T) {
+	t.Parallel()
+	impls := append([]*impl_set{scalar_impl()}, get_impls_to_test()...)
+	check := func(a, b []byte, first, last int) {
+		for _, i := range impls {
+			if x, y := i.index_difference(a, b), i.last_index_difference(a, b); x != first || y != last {
+				t.Helper()
+				t.Fatalf("%s failed for length %d: expected: %d %d != actual: %d %d at vector size: %d", i.name, len(a), first, last, x, y, simd_vector_size())
+			}
+		}
+	}
+	// Sizes around multiples of the vector size, with differences at every position
+	for _, sz := range []int{0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 320, 600} {
+		for _, align := range []int{0, 1, 15, 31, 63} {
+			// the two are not aligned the same way, and are at the end of their buffers
+			a, _ := aligned_slice(sz+align, 64)
+			b, _ := aligned_slice(sz+align+3, 64)
+			a, b = a[align:], b[align+3:]
+			memset(a, 'x')
+			memset(b, 'x')
+			check(a, b, -1, -1)
+			for pos := range sz {
+				b[pos] = 'y'
+				check(a, b, pos, pos)
+				other := (pos*7 + 3) % sz
+				b[other] = 'z'
+				check(a, b, min(pos, other), max(pos, other))
+				b[pos], b[other] = 'x', 'x'
+			}
+		}
 	}
 }

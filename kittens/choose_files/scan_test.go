@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/kovidgoyal/kitty/tools/fzf"
 	"github.com/kovidgoyal/kitty/tools/ignorefiles"
 	"github.com/kovidgoyal/kitty/tools/utils"
 )
@@ -96,7 +97,7 @@ func (n node) ReadFile(name string) ([]byte, error) {
 		return nil, fs.ErrNotExist
 	}
 	p := &n
-	for x := range strings.SplitSeq(strings.Trim(name, string(os.PathSeparator)), string(os.PathSeparator)) {
+	for x := range strings.SplitSeq(strings.Trim(filepath.Clean(name), string(os.PathSeparator)), string(os.PathSeparator)) {
 		c, found := p.children[x]
 		if !found {
 			return nil, fs.ErrNotExist
@@ -150,10 +151,16 @@ func TestChooseFilesIgnore(t *testing.T) {
 				}},
 			}},
 		}},
+		"z": {name: "z", children: map[string]*node{
+			"5": {name: "5"}, "6": {name: "6"}, "7.png": {name: "7.png"},
+			"d":          {name: "d", children: map[string]*node{}},
+			".gitignore": {name: ".gitignore", data: "5\nd"},
+			".git":       {name: ".git", data: "gitdir: /elsewhere"},
+		}},
 	}}
-	r := func(respect_ignores bool, expected string) {
+	scan := func(respect_ignores bool, filter func(string) bool, expected string) {
 		ch := make(chan bool)
-		s := new_filesystem_scanner("/", ch, nil)
+		s := new_filesystem_scanner("/", ch, filter)
 		s.dir_reader = root.ReadDir
 		s.file_reader = root.ReadFile
 		s.global_gitignore = ignorefiles.NewGitignore()
@@ -177,8 +184,130 @@ func TestChooseFilesIgnore(t *testing.T) {
 			t.Fatalf("Incorrect ignoring:\n%s", diff)
 		}
 	}
-	r(true, `x y b c.png x/s x/1 x/2 y/s y/3 y/4 y/5 x/s/m y/s/6`)
-	r(false, `x y a b c.png x/s x/1 x/2 x/3 y/s y/3 y/4 y/5 x/s/m x/s/n y/s/3 y/s/4 y/s/5 y/s/6`)
+	r := func(respect_ignores bool, expected string) { scan(respect_ignores, nil, expected) }
+	r(true, `x y z b c.png x/s x/1 x/2 y/s y/3 y/4 y/5 z/6 x/s/m y/s/6`)
+	r(false, `x y z a b c.png x/s x/1 x/2 x/3 y/s y/3 y/4 y/5 z/d z/5 z/6 z/7.png x/s/m x/s/n y/s/3 y/s/4 y/s/5 y/s/6`)
+	// in directories only mode files are filtered out, but .git files must still be noticed
+	dirs_only := func(string) bool { return false }
+	scan(true, dirs_only, `x y z x/s y/s`)
+	scan(false, dirs_only, `x y z x/s y/s z/d`)
+}
+
+// The global gitignore is determined for each repository
+//
+//kitty:race
+func TestChooseFilesPerRepositoryGlobalGitignore(t *testing.T) {
+	root := tree_from_files(map[string]string{
+		"a/.git/x": "", "a/one": "", "a/sub/one": "", "a/two": "",
+		"b/.git": "gitdir: /store/b", "b/one": "", "b/two": "",
+		"c/one": "", "c/two": "",
+		"store/b/commondir": "../common",
+	})
+	ch := make(chan bool)
+	s := new_filesystem_scanner("/", ch, nil)
+	s.dir_reader = root.ReadDir
+	s.file_reader = root.ReadFile
+	var repos []ignorefiles.GitRepository
+	s.global_gitignore_for = func(repo ignorefiles.GitRepository) ignorefiles.IgnoreFile {
+		repos = append(repos, repo)
+		ans := ignorefiles.NewGitignore()
+		if err := ans.LoadLines(utils.IfElse(repo.Worktree == "/a", "one", "two")); err != nil {
+			t.Error(err)
+		}
+		return ans
+	}
+	s.Start()
+	for range ch {
+	}
+	if s.err != nil {
+		t.Fatal(s.err)
+	}
+	if diff := cmp.Diff([]ignorefiles.GitRepository{
+		{Worktree: "/a", GitDir: "/a/.git", CommonDir: "/a/.git"},
+		{Worktree: "/b", GitDir: "/store/b", CommonDir: "/store/b/../common"},
+	}, repos); diff != "" {
+		t.Fatalf("Incorrect repositories:\n%s", diff)
+	}
+	ci := CollectionIndex{}
+	actual := utils.Map(func(x ResultItem) string { return x.text }, s.Batch(&ci))
+	expected := `a b c store a/sub a/two b/one c/one c/two store/b store/b/commondir`
+	if diff := cmp.Diff(strings.Split(expected, ` `), actual); diff != "" {
+		t.Fatalf("Incorrect ignoring:\n%s", diff)
+	}
+}
+
+// build a tree from a map of file paths to file contents
+func tree_from_files(files map[string]string) node {
+	root := node{name: string(os.PathSeparator), children: map[string]*node{}}
+	for path, data := range files {
+		p := &root
+		for part := range strings.SplitSeq(path, "/") {
+			if p.children == nil {
+				p.children = map[string]*node{}
+			}
+			if p.children[part] == nil {
+				p.children[part] = &node{name: part}
+			}
+			p = p.children[part]
+		}
+		p.data = data
+	}
+	return root
+}
+
+//kitty:race
+func TestChooseFilesGitRepos(t *testing.T) {
+	root := tree_from_files(map[string]string{
+		// a repository with a submodule
+		"r/.git/info/exclude":            "x",
+		"r/.git/modules/sm/info/exclude": "y",
+		"r/.git/worktrees/w/commondir":   "../..\n",
+		"r/sm/.git":                      "gitdir: ../.git/modules/sm\n",
+		"r/sm/x":                         "",
+		"r/sm/y":                         "",
+		"r/sm/z":                         "",
+		"r/x":                            "",
+		"r/.gitignore":                   "q",
+		"r/.ignore":                      "i",
+		"r/q":                            "",
+		"r/sm/q":                         "",
+		"r/sm/i":                         "",
+		// .gitignore files in sub directories of a repository
+		"r/s/.gitignore": "n\n/a",
+		"r/s/a":          "",
+		"r/s/n":          "",
+		"r/s/t/a":        "",
+		"r/s/t/n":        "",
+		// negations override the rules of parent directories
+		"n/.git/info/exclude": "",
+		"n/.gitignore":        "build\n*.log",
+		"n/s/.gitignore":      "!build/\n!k.log",
+		"n/s/build/f":         "",
+		"n/s/k.log":           "",
+		"n/s/o.log":           "",
+		// which are not used outside of repositories
+		"p/.gitignore": "n",
+		"p/n":          "",
+		// a worktree of that repository
+		"w/.git": "gitdir: /r/.git/worktrees/w\n",
+		"w/x":    "",
+		"w/y":    "",
+	})
+	ch := make(chan bool)
+	s := new_filesystem_scanner("/", ch, nil)
+	s.dir_reader = root.ReadDir
+	s.file_reader = root.ReadFile
+	s.Start()
+	for range ch {
+	}
+	if s.err != nil {
+		t.Fatal(s.err)
+	}
+	actual := utils.Map(func(x ResultItem) string { return x.text }, s.Batch(&CollectionIndex{}))
+	// batches are in breadth first order with the entries of each directory sorted
+	if diff := cmp.Diff(strings.Split(`n p r w n/s p/n r/s r/sm w/y n/s/build n/s/k.log r/s/t r/sm/q r/sm/x r/sm/z n/s/build/f r/s/t/a`, ` `), actual); diff != "" {
+		t.Fatalf("Incorrect ignoring:\n%s", diff)
+	}
 }
 
 //kitty:race
@@ -287,6 +416,136 @@ func TestChooseFilesScoring(t *testing.T) {
 	af("mime:image/png:A", "x", "y", "c.png", "x/s")
 	af("mime:image/*:A", "x", "y", "c.png", "x/s")
 	af("glob:*:All", "x", "y", "a", "b", "c.png", "x/s", "x/1", "x/2", "x/3", "y/3", "y/4", "y/5", "x/s/m", "x/s/n")
+}
+
+//kitty:race
+func TestChooseFilesChangingQueries(t *testing.T) {
+	root := node{name: string(os.PathSeparator)}
+	root.generate_random_tree(3, 30)
+	done := make(chan bool, 1)
+	s := NewFileSystemScorer("/", "", Filter{}, false, func(err error, is_complete bool) {
+		if err != nil {
+			t.Error(err)
+		}
+		if is_complete {
+			done <- true
+		}
+	})
+	scan_allowed := make(chan bool)
+	s.dir_reader = func(path string) ([]fs.DirEntry, error) {
+		if path != "/" {
+			<-scan_allowed
+		}
+		return root.ReadDir(path)
+	}
+	s.file_reader = root.ReadFile
+	s.global_gitignore = ignorefiles.NewGitignore()
+	s.Start()
+	// changing the query while scanning must not stop the scan
+	s.Change_query("x")
+	s.Change_query("a")
+	close(scan_allowed)
+	matcher := fzf.NewFuzzyMatcher(fzf.PATH_SCHEME)
+	check := func(query string) {
+		t.Helper()
+		<-done
+		var all []ResultItem
+		for ci := (CollectionIndex{}); ; {
+			b := s.scanner.Batch(&ci)
+			if len(b) == 0 {
+				break
+			}
+			all = append(all, b...)
+		}
+		if len(all) < 10000 {
+			t.Fatalf("the scan was stopped with only %d items", len(all))
+		}
+		scores, err := matcher.Score(utils.Map(func(r ResultItem) string { return r.text }, all), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type result struct {
+			Text      string
+			Positions []int
+			Score     uint
+			Idx       int
+		}
+		var expected []result
+		for i, r := range scores {
+			if query == "" || r.Score > 0 {
+				expected = append(expected, result{all[i].text, r.Positions, r.Score, i})
+			}
+		}
+		slices.SortStableFunc(expected, func(a, b result) int {
+			if a.Score != b.Score {
+				return int(b.Score) - int(a.Score)
+			}
+			return utils.IfElse(query == "", 0, len(a.Text)-len(b.Text))
+		})
+		results, is_complete := s.Results()
+		if !is_complete || results.Len() != len(expected) {
+			t.Fatalf("got %d results instead of %d for %#v", results.Len(), len(expected), query)
+		}
+		for i, r := range results.RenderedMatches(CollectionIndex{}, -1) {
+			if e := expected[i]; r.text != e.Text || !slices.Equal(r.positions, e.Positions) || int(r.score.Index()) != e.Idx {
+				t.Fatalf("incorrect result at %d for %#v: %s != %v", i, query, r, e)
+			}
+		}
+	}
+	check("a")
+	for _, q := range []string{"ab", "abc", "ab", "abcd", "a", "", "z", "zé", "b/c", "qqqqqqqq", "q"} {
+		s.Change_query(q)
+		check(q)
+	}
+}
+
+// TestChooseFilesQueryDuringSlowScan checks that a new query is applied to what
+// has been scanned without waiting for the scan to find more.
+//
+//kitty:race
+func TestChooseFilesQueryDuringSlowScan(t *testing.T) {
+	root := node{name: string(os.PathSeparator), children: map[string]*node{
+		"abc": {name: "abc"}, "dir": {name: "dir", children: map[string]*node{}},
+	}}
+	updated := make(chan bool, 1)
+	s := NewFileSystemScorer("/", "", Filter{}, false, func(err error, is_complete bool) {
+		if err != nil {
+			t.Error(err)
+		}
+		select {
+		case updated <- true:
+		default:
+		}
+	})
+	scan_allowed := make(chan bool)
+	defer close(scan_allowed)
+	s.dir_reader = func(path string) ([]fs.DirEntry, error) {
+		if path != "/" {
+			<-scan_allowed
+		}
+		return root.ReadDir(path)
+	}
+	s.file_reader = root.ReadFile
+	s.global_gitignore = ignorefiles.NewGitignore()
+	s.Start()
+	defer s.Cancel()
+	wait_for := func(num int) {
+		t.Helper()
+		timeout := time.After(5 * time.Second)
+		for {
+			if r, _ := s.Results(); r.Len() == num {
+				return
+			}
+			select {
+			case <-updated:
+			case <-timeout:
+				t.Fatalf("did not get %d results", num)
+			}
+		}
+	}
+	wait_for(2)
+	s.Change_query("a")
+	wait_for(1)
 }
 
 func combined_filter(t *testing.T, specs ...string) Filter {
@@ -584,7 +843,6 @@ func run_scoring(b *testing.B, depth, breadth int, query string) {
 		s.dir_reader = root.ReadDir
 		s.global_gitignore = ignorefiles.NewGitignore()
 		b.StartTimer()
-		s.scanner.Start()
 		s.Start()
 		wg.Wait()
 	}

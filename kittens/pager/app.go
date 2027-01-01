@@ -17,6 +17,7 @@ import (
 	"github.com/kovidgoyal/kitty/tools/tui"
 	"github.com/kovidgoyal/kitty/tools/tui/graphics"
 	"github.com/kovidgoyal/kitty/tools/tui/loop"
+	"github.com/kovidgoyal/kitty/tools/tui/scrolling"
 	"github.com/kovidgoyal/kitty/tools/utils"
 )
 
@@ -24,6 +25,10 @@ var _ = fmt.Print
 
 // The number of rows of the window that are not the text, the status line
 const status_rows = 1
+
+// The first image id of the queries for support of zstd compression, a query
+// does not affect any image with the same id
+const zstd_query_id = 7891227
 
 // The shortest time between two draws while the input is read, so that reading
 // fast does not draw for every read
@@ -36,12 +41,16 @@ type app struct {
 	lp       *loop.Loop
 	conf     *Config
 	shortcut config.ShortcutTracker
+	// The keys of cursor mode, see cursor_keys.go
+	cursor_shortcut config.ShortcutTracker
 	// The width of the window
 	columns uint
 	// Following the input, as F does, see follow.go
 	following bool
 	// Whether the view follows the input without F, see --follow
 	follow_opt bool
+	// The input is that of a window that keeps growing, see --live-input
+	live_input bool
 	// Whether the numbers of the lines are shown, and the number of columns
 	// at the left of the window they take up, see line_numbers.go
 	line_numbers bool
@@ -67,8 +76,14 @@ type app struct {
 	// Whether the screen is to be cleared before it is drawn
 	clear_pending bool
 	smooth        smooth_scroll
+	// Scrolls the text continuously, see auto_scroll.go
+	auto_scroller *scrolling.AutoScroller
+	// The part of a row continuous scrolling has not scrolled yet, when the
+	// terminal does not support smooth scrolling
+	auto_pending float64
 	// The images placed in the terminal, and the number of virtual placements sent, see images.go
 	images       images_state
+	zstd         graphics.ZstdSupport
 	virtual_sent int
 	// The token to read the data of the images the terminal has with, if
 	// it gave one, and the save that waits for it, if any, see save.go
@@ -102,11 +117,16 @@ type app struct {
 	jump *pending_jump
 	// The last frame drawn
 	frame Frame
+	// The rows of the last frame, kept on the screen while the search, or
+	// the filter, of the text typed has nothing to show yet, see incremental.go
+	held *held_rows
 	// The scrollbar, see scrollbar.go
 	scrollbar scrollbar_state
 	// Read the options of kitty.conf for the scrollbar and hyperlinks, nil
 	// if they are not read again when the window is focused, see kitty_conf.go
 	read_kitty_options func() kitty_options
+	// Whether text selected with the mouse is copied to the clipboard too, see kitty_options
+	copy_on_select_to_clipboard bool
 	// The hyperlink the mouse is over and the pointer shape shown, see hover.go
 	hover   hover_state
 	pointer pointer_state
@@ -117,6 +137,8 @@ type app struct {
 	mouse config.MouseShortcutTracker
 	// The command to open hyperlinks with, empty to ask the terminal to open them
 	open_link_with string
+	// The features disabled by secure mode, see secure.go
+	disabled secure_feature
 	// Whether the terminal can open hyperlinks, the identifier of the query
 	// for it, and the hyperlinks it was asked to open and did not reply about
 	// yet, by the identifiers of the requests
@@ -143,6 +165,8 @@ type app struct {
 	start_cursor bool
 	// The keys of the commands to run once the input was read, see start.go
 	start_commands []string
+	// The man pages opened from the references in the text, see man.go
+	man man_pages
 	// The files shown, and how they are read, see files.go
 	files     file_list
 	file_opts file_options
@@ -230,6 +254,7 @@ func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool)
 	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow, spinner: tui.NewSpinner("dots")}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
 	ans.hover.x, ans.hover.y = -1, -1
+	ans.init_auto_scroll()
 	// the colors of the terminal are taken to be dark until it tells
 	ans.scrollbar.colors = &terminal_colors{}
 	colors := ans.colors_for(false)
@@ -252,7 +277,7 @@ func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool)
 // status line, so that the help can be found, empty if the action has no key
 func status_hint(conf *Config, action, text string) string {
 	for _, ac := range conf.KeyboardShortcuts {
-		if ac.Name == action && ac.Args == "" {
+		if ac.Mode == "" && ac.Name == action && ac.Args == "" {
 			return typed_keys(ac.Normalized_keys) + " " + text
 		}
 	}
@@ -276,6 +301,9 @@ func (self *app) start_reading(f *os.File, opts input_options) {
 		if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
 			opts.highlight = nil
 		}
+	}
+	if opts.decoders == nil {
+		opts.decoders = new_input_decoders(opts)
 	}
 	d.input_opts = opts
 	opts.stopped = func(offset int64) { d.input_offset.Store(offset) }
@@ -342,7 +370,7 @@ func (self *app) apply_start_line() error {
 		self.start_line, self.start_rows = line, nil
 	}
 	_, _, num_lines := self.src.State()
-	if num_lines <= line+int(self.view.height) && !self.input_done.Load() {
+	if num_lines <= line+int(self.view.height) && !self.input_done.Load() && !(self.live_input && num_lines > line) {
 		return nil
 	}
 	self.start_line = -1
@@ -398,6 +426,12 @@ func (self *app) resize(sz loop.ScreenSize) error {
 		self.rows_changed_selection()
 	}
 	self.set_size(sz)
+	// the rows on the screen are not those of the new size
+	self.held = nil
+	// a man page is formatted again for the new width
+	if err := self.reflow_man_page(); err != nil {
+		return err
+	}
 	if err := self.view.SetSize(self.text_columns(), sz.HeightCells-min(sz.HeightCells, status_rows)); err != nil {
 		return err
 	}
@@ -430,7 +464,7 @@ func (self *app) set_size(sz loop.ScreenSize) {
 // Start in the mode, after searching for the pattern, if any, see --start-in
 func (self *app) start_in(mode, pattern string) error {
 	if pattern != "" {
-		if err := self.start_search(pattern, true); err != nil {
+		if err := self.start_search(pattern, true, 1); err != nil {
 			return err
 		}
 	}
@@ -497,6 +531,10 @@ func (self *app) on_escape_code(etype loop.EscapeCodeType, payload []byte) error
 
 // Called when the input has grown or ended, or failed, or the search found more
 func (self *app) on_wakeup() error {
+	// a man page formatted by man, see man.go
+	if err := self.on_man_page(); err != nil {
+		return err
+	}
 	if self.help != nil {
 		// the input is shown again when the help is closed
 		return self.help.on_wakeup()
@@ -543,10 +581,16 @@ func (self *app) apply_input_changes() error {
 	// the generation is checked as well, as the input can be restyled
 	// before it is told that it changed, see rehighlight()
 	if generation, _, _ := self.src.State(); self.input_changed.Swap(false) || generation != self.view.generation {
-		if generation, _, _ := self.src.State(); generation != self.view.generation {
+		// the lines that are the same as those drawn, as when the tail of live
+		// input was replaced, see Source.Truncate()
+		unchanged_lines, unchanged := self.src.Unchanged(self.view.generation)
+		if generation, _, _ := self.src.State(); generation != self.view.generation && !unchanged {
 			// the images of the input replaced, see images.go
 			self.images.reset(self.term)
 			self.virtual_sent = 0
+		}
+		if unchanged && generation != self.view.generation {
+			self.input_truncated(unchanged_lines)
 		}
 		if self.start_line > -1 {
 			if err := self.view.SourceChanged(false); err != nil {
@@ -554,7 +598,7 @@ func (self *app) apply_input_changes() error {
 			}
 			return self.apply_start_line()
 		}
-		if generation, _, _ := self.src.State(); generation != self.view.generation && !self.src.SameLines(self.view.generation) {
+		if generation, _, _ := self.src.State(); generation != self.view.generation && !unchanged && !self.src.SameLines(self.view.generation) {
 			// the lines of the selection, labels and marks are of the input replaced
 			self.clear_selection()
 			self.visual, self.hints = nil, nil
@@ -569,15 +613,34 @@ func (self *app) apply_input_changes() error {
 	return nil
 }
 
+// The lines of the input from the line on were replaced, see
+// Source.Truncate(). The selection in them is no longer of their text.
+func (self *app) input_truncated(line int) {
+	in_lines := func(pos tui.LinePos) bool { p, ok := pos.(sel_line); return ok && p.line >= line }
+	selected := !self.selection.IsEmpty() && (in_lines(self.selection.StartLine()) || in_lines(self.selection.EndLine()))
+	if selected || (self.block != nil && (self.block.first.Line >= line || self.block.last.Line >= line)) {
+		if self.visual != nil && self.visual.selecting != no_selection {
+			self.stop_selecting()
+		} else {
+			self.clear_selection()
+		}
+	}
+	// the virtual placements removed are sent again, see images.go
+	self.virtual_sent = min(self.virtual_sent, self.src.NumVirtualPlacements())
+}
+
 // Do the action of a shortcut
 func (self *app) dispatch_action(name, args string) (err error) {
 	v := self.view
 	if err = self.apply_input_changes(); err != nil {
 		return err
 	}
+	self.stop_auto_scroll_for(name)
 	// the count typed before the key, as in less, see app.count
 	count, has_count := self.take_count()
 	switch name {
+	case "auto_scroll":
+		return self.start_auto_scroll(args)
 	case "quit":
 		return self.quit()
 	case "scroll_by":
@@ -614,6 +677,10 @@ func (self *app) dispatch_action(name, args string) (err error) {
 			err = v.ScrollToLineStart()
 		case "line-end":
 			err = v.ScrollToLineEnd()
+		case "next-section":
+			err = self.scroll_to_section(true, count)
+		case "prev-section":
+			err = self.scroll_to_section(false, count)
 		default:
 			return fmt.Errorf("Unknown place to scroll_to: %#v", args)
 		}
@@ -632,7 +699,7 @@ func (self *app) dispatch_action(name, args string) (err error) {
 			if cerr != nil {
 				return fmt.Errorf("The number of columns to scroll_sideways is not a number: %#v", args)
 			}
-			err = v.ScrollSideways(n)
+			err = v.ScrollSideways(n * max(1, count))
 		}
 	case "toggle_wrap":
 		self.rows_changed_selection()
@@ -657,6 +724,8 @@ func (self *app) dispatch_action(name, args string) (err error) {
 		}
 	case "hyperlink_hints":
 		return self.start_hints()
+	case "man_back":
+		err = self.man_back(count)
 	case "clear_selection_or_quit":
 		// the selection, else the matches of the search, else quit
 		switch {
@@ -670,28 +739,32 @@ func (self *app) dispatch_action(name, args string) (err error) {
 	case "start_search":
 		switch strings.TrimSpace(args) {
 		case "forward":
-			return self.start_prompt('/')
+			err = self.start_search_prompt('/', count)
 		case "backward":
-			return self.start_prompt('?')
+			err = self.start_search_prompt('?', count)
 		default:
 			return fmt.Errorf("Unknown direction to start_search in: %#v", args)
 		}
+		return err
 	case "next_match":
 		switch strings.TrimSpace(args) {
 		case "next":
-			err = self.next_match(false)
+			err = self.next_match(false, count)
 		case "previous":
-			err = self.next_match(true)
+			err = self.next_match(true, count)
 		case "next-in-files":
-			err = self.next_match_in_files(false)
+			err = self.next_match_in_files(false, count)
 		case "previous-in-files":
-			err = self.next_match_in_files(true)
+			err = self.next_match_in_files(true, count)
 		default:
 			return fmt.Errorf("Unknown match for next_match: %#v", args)
 		}
 	case "command_mode":
 		return self.start_prompt(':')
 	case "save":
+		if self.is_disabled(feature_logfile) {
+			break
+		}
 		return self.start_prompt('s')
 	case "match_bracket":
 		if b := strings.TrimSpace(args); len(b) == 1 && strings.Contains("{}()[]", b) {
@@ -702,8 +775,14 @@ func (self *app) dispatch_action(name, args string) (err error) {
 	case "filter":
 		return self.start_prompt('&')
 	case "shell_command":
+		if self.is_disabled(feature_shell) {
+			break
+		}
 		return self.start_prompt('!')
 	case "pipe":
+		if self.is_disabled(feature_pipe) {
+			break
+		}
 		return self.read_key("pipe from mark: ", func(mark string) error {
 			self.pipe_mark = mark
 			return self.start_prompt('|')
@@ -771,20 +850,28 @@ func (self *app) on_key_event(ev *loop.KeyEvent) error {
 		ev.Handled = true
 		return self.draw()
 	}
-	// keys that are not commands drop the count, except the first key of
-	// the commands of two keys of cursor mode, such as gg
+	if handled, err := self.on_auto_scroll_key(ev); handled {
+		return err
+	}
+	// keys that are not commands drop the count, except the first keys of
+	// commands of more than one key, such as gg, and y in cursor mode
 	defer func() {
-		if self.visual == nil || self.visual.pending == "" {
+		if !self.shortcut.InSequence() && (self.visual == nil || !self.visual.yanking && !self.cursor_shortcut.InSequence()) {
 			self.count = 0
 		}
 	}()
-	if self.visual != nil {
+	// the rest of a sequence of keys of the default mode is not of cursor mode
+	if self.visual != nil && !self.shortcut.InSequence() {
 		if err := self.on_visual_key_event(ev); err != nil || ev.Handled {
 			return err
 		}
 	}
-	if ac := self.shortcut.Match(ev, self.conf.KeyboardShortcuts); ac != nil {
+	if ac := self.shortcut.Match(ev, shortcuts_of_mode(self.conf, "")); ac != nil {
 		ev.Handled = true
+		// holding the key down must not change the speed
+		if ac.Name == "auto_scroll" && ev.Type == loop.REPEAT {
+			return nil
+		}
 		if err := self.dispatch_action(ac.Name, ac.Args); err != nil || self.visual == nil {
 			return err
 		}
@@ -988,6 +1075,10 @@ func (self *app) draw() (err error) {
 	}
 	if err = self.apply_start_line(); err != nil {
 		return err
+	}
+	if self.rows_held() {
+		self.draw_status_only()
+		return nil
 	}
 	var frame Frame
 	if self.start_line > -1 {

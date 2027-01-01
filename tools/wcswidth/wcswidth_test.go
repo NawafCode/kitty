@@ -3,6 +3,7 @@
 package wcswidth
 
 import (
+	"math/rand"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -55,6 +56,8 @@ func TestWCSWidth(t *testing.T) {
 	wcswidth("\U0001F1E6a\U0001F1E8a", 6)
 	wcswidth("\U0001F1E6\U0001F1E8a", 3)
 	wcswidth("\U0001F1E6\U0001F1E8\U0001F1E6", 4)
+	// a flag is part of the same grapheme as the prepended char before it
+	wcswidth("\u0600\U0001F1E6\U0001F1E8a", 1)
 	wcswidth("a\u00adb", 2)
 	// Spacing marks widen the cell they are added to, see the Spacing marks section of the text sizing protocol
 	// Thai SARA AM
@@ -189,5 +192,42 @@ func TestCellIterator(t *testing.T) {
 	ci.Forward()
 	if ci.Current() != "2" {
 		t.Fatalf("switching to forward failed, %#v != %#v", "2", ci.Current())
+	}
+}
+
+func TestSimpleText(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	simple := []string{"a", " ", "~", "word", "\x1b[31m", "\x1b[m", "\x1b[38:2:1:2:3m", "\x1b[0;1m"}
+	all := append(simple, "\x1b[5", "\x1b[", "\x1b", "é", "\t", "\n", "宽", "\u0301", "👍", "\ufe0f", "\x1b[?1m", "\x7f", "\x1b[200~", "\x1b]8;;x\x1b\\", "\x9b", "\xc2")
+	num_simple := 0
+	for i := range 30000 {
+		tokens := [][]string{simple, all}[i%2]
+		text := ""
+		for range r.Intn(9) {
+			text += tokens[r.Intn(len(tokens))]
+		}
+		if _, ok := SimpleStringwidth(text, len(text)); ok {
+			num_simple++
+		}
+		data := []byte(text)
+		if expected, actual := CreateWCWidthIterator().Parse(data), Stringwidth(text); expected != actual {
+			t.Fatalf("Incorrect width of %#v: %d != %d", text, expected, actual)
+		}
+		stripped := ""
+		p := EscapeCodeParser{HandleRune: func(ch rune) error { stripped += string(ch); return nil }}
+		_ = p.Parse(data)
+		if actual := StripEscapeCodes(text); stripped != actual {
+			t.Fatalf("Incorrect stripping of %#v: %#v != %#v", text, stripped, actual)
+		}
+		limit := 1 + r.Intn(12)
+		ti := create_truncate_iterator()
+		ti.limit = limit
+		pos, width := ti.parse(data)
+		if actual, actual_width := TruncateToVisualLengthWithWidth(text, limit); actual != text[:pos] || actual_width != width {
+			t.Fatalf("Incorrect truncation of %#v to %d: %#v (%d) != %#v (%d)", text, limit, text[:pos], width, actual, actual_width)
+		}
+	}
+	if num_simple < 15000 {
+		t.Fatalf("Too few simple strings tested: %d", num_simple)
 	}
 }

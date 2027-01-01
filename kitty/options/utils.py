@@ -3,6 +3,7 @@
 
 
 import enum
+import os
 import re
 import sys
 from collections import defaultdict
@@ -119,8 +120,12 @@ class InvalidMods(ValueError):
     'goto_session',
     'save_as_session',
     'close_session',
+    'connect_domain',
+    'detach_domain',
     'set_session',
     'command_palette',
+    'select_tab',
+    'select_window',
 )
 def shlex_parse(func: str, rest: str) -> FuncArgsType:
     return func, to_cmdline(rest)
@@ -250,9 +255,9 @@ def signal_child_parse(func: str, rest: str) -> FuncArgsType:
     signals = []
     for q in rest.split():
         try:
-            signum = getattr(signal, q.upper())
-        except AttributeError:
-            log_error(f'Unknown signal: {rest} ignoring')
+            signum = signal.Signals[q.upper()]
+        except KeyError:
+            log_error(f'Unknown signal: {q} ignoring')
         else:
             signals.append(signum)
     return func, tuple(signals)
@@ -1057,7 +1062,7 @@ def background_images(x: str) -> tuple[str, ...]:
     from glob import glob
 
     x = resolve_abs_or_config_path(x, None)
-    return tuple(x for x in sorted(glob(x)) if x.rpartition('.')[-1].lower() in ('jpeg', 'jpg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif')) or (x,)
+    return tuple(x for x in sorted(glob(x)) if x.rpartition('.')[-1].lower() in ('jpeg', 'jpg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif', 'jxl')) or (x,)
 
 
 def filter_notification(val: str, current_val: dict[str, str]) -> Iterator[tuple[str, str]]:
@@ -1221,6 +1226,13 @@ def clone_source_strategies(x: str) -> frozenset[str]:
     return frozenset({'venv', 'conda', 'path', 'env_var'} & set(x.lower().split(',')))
 
 
+def new_windows_inherit(x: str) -> frozenset[str]:
+    ans = frozenset(filter(None, (q.strip() for q in x.lower().split(',')))) - {'none'}
+    if unknown := ans - {'session', 'domain'}:
+        raise ValueError(f'Unknown values for new_windows_inherit: {", ".join(sorted(unknown))}')
+    return ans
+
+
 def clear_all_mouse_actions(val: str, dict_with_parse_results: dict[str, Any] | None = None) -> bool:
     ans = to_bool(val)
     if ans and dict_with_parse_results is not None:
@@ -1302,6 +1314,158 @@ def env(val: str, current_val: dict[str, str]) -> Iterable[tuple[str, str]]:
                 yield key, v
         else:
             yield val, DELETE_ENV_VAR
+
+
+class DomainAddressParser:
+    """What is common to the addresses of domains that are not on this computer. Must match address.go"""
+
+    def __init__(self, spec: str) -> None:
+        self.spec = spec
+        if has_control_characters(spec):
+            raise self.fail('it has control characters or invalid UTF-8')
+        self.url, _, options = spec.partition(' ')
+        self.options = options.strip(' ')
+        try:
+            self.words = tuple(shlex_split(self.options))
+        except ValueError as err:
+            raise self.fail(f'its options are invalid: {err}')
+
+    def fail(self, reason: str) -> ValueError:
+        return ValueError(f'{self.spec!r} is not a valid address for a domain, {reason}')
+
+    def decode(self, x: str) -> str:
+        from urllib.parse import unquote
+
+        if re.search(r'%(?![0-9a-fA-F]{2})', x):
+            raise self.fail('it has an invalid percent encoding')
+        try:
+            ans = unquote(x, errors='strict')
+        except UnicodeDecodeError:
+            raise self.fail('it has invalid UTF-8')
+        if has_control_characters(ans):
+            raise self.fail('it has control characters or invalid UTF-8')
+        return ans
+
+    def split_url(self, scheme: str) -> tuple[str, str]:
+        """The authority and the name of the domain"""
+        prefix = f'{scheme}://'
+        if not self.url.startswith(prefix):
+            raise self.fail(f'it must start with {prefix}')
+        authority, _, name = self.url[len(prefix) :].partition('/')
+        return authority, self.decode(name.removesuffix('/'))
+
+
+def parse_container_domain_address(scheme: str, spec: str) -> str:
+    """Must match parse_container_address() in address.go"""
+    from urllib.parse import quote
+
+    p = DomainAddressParser(spec)
+    authority, name = p.split_url(scheme)
+    user, has_user, container = authority.rpartition('@')
+    user = p.decode(user)
+    if has_user and not user:
+        raise p.fail('the name of the user is empty')
+    if has_user and scheme in ('distrobox', 'toolbox', 'k8s'):
+        raise p.fail(f'{scheme} does not allow specifying the user')
+    is_instance = scheme in ('incus', 'lxd')
+    if is_instance and user.startswith('-'):
+        raise p.fail('the name of the user is invalid')
+    server = r'([a-zA-Z0-9][a-zA-Z0-9_.-]*:)?' if is_instance else ''
+    if not re.fullmatch(server + r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', container):
+        raise p.fail('the name of the container is missing or invalid')
+    ans = f'{scheme}://' + (quote(user, safe='') + '@' if user else '') + container
+    if name:
+        ans += '/' + quote(name, safe='')
+    return f'{ans} {p.options}' if p.options else ans
+
+
+def parse_exec_domain_address(spec: str) -> str:
+    """Must match parse_exec_address() in address.go"""
+    from urllib.parse import quote
+
+    p = DomainAddressParser(spec)
+    if not p.words or not p.words[0]:
+        raise p.fail('it has no command, it must be of the form exec:name command')
+    return f'exec:{quote(p.decode(p.url.removeprefix("exec:")), safe="")} {p.options}'
+
+
+def parse_ssh_domain_address(spec: str) -> str:
+    """Must match parse_ssh_address() in address.go"""
+    from urllib.parse import quote
+
+    p = DomainAddressParser(spec)
+    fail, options = p.fail, p.options
+    authority, name = p.split_url('ssh')
+    userinfo, has_user, host = authority.rpartition('@')
+    user = p.decode(userinfo.partition(';')[0])  # connection parameters, which OpenSSH ignores
+    if has_user and not user:
+        raise fail('the name of the user is empty')
+    if host.startswith('['):
+        host, sep, after = host[1:].partition(']')
+        if not sep or after[:1] not in ('', ':'):
+            raise fail('the IPv6 address is invalid')
+        has_port, port = after[:1], after[1:]
+    elif host.count(':') > 1:
+        raise fail('IPv6 addresses must be enclosed in brackets')
+    else:
+        host, has_port, port = host.partition(':')
+    if not host or host.startswith('-') or '[' in host or ']' in host:
+        raise fail('the name of the host is missing or invalid')
+    if has_port:
+        if not re.fullmatch(r'[0-9]+', port) or not 0 < int(port) < 65536:
+            raise fail('the port is invalid')
+        port = str(int(port))
+    ans = 'ssh://'
+    if user:
+        ans += quote(user, safe='') + '@'
+    ans += f'[{host}]' if ':' in host else host
+    if port:
+        ans += f':{port}'
+    if name:
+        ans += '/' + quote(name, safe='')
+    return f'{ans} {options}' if options else ans
+
+
+def has_control_characters(x: str) -> bool:
+    return any(ch < ' ' or '\x7f' <= ch < '\xa0' or '\ud800' <= ch <= '\udfff' or ch == '\ufffd' for ch in x)
+
+
+def parse_domain_address(spec: str) -> str:
+    """The canonical form of the address of a domain, so that there is only one connection to it. Must match ParseAddress() in address.go"""
+    spec = spec or 'local:'
+    scheme, sep, rest = spec.partition(':')
+    if not sep:
+        raise ValueError(
+            f'{spec} is neither the name of a domain nor an address for one,'
+            ' addresses start with local:, unix:, ssh:, podman:, docker:, distrobox:, toolbox:, k8s:, incus:, lxd: or exec:'
+        )
+    match scheme:
+        case 'local':
+            if has_control_characters(rest):
+                raise ValueError(f'The name of a domain must not contain control characters or invalid UTF-8: {rest!r}')
+            return spec
+        case 'unix':
+            if has_control_characters(rest):
+                raise ValueError(f'The path to the socket of a domain must not contain control characters or invalid UTF-8: {rest!r}')
+            if rest.startswith('@'):
+                if sys.platform != 'linux':
+                    raise ValueError(f'Abstract UNIX sockets are only supported on Linux. Cannot use: {spec}')
+                if rest == '@':
+                    raise ValueError(f'The abstract UNIX socket has no name: {spec}')
+                return spec
+            path = os.path.expanduser(rest)
+            if not os.path.isabs(path):
+                raise ValueError(f'The path to the socket of a domain must be absolute, not: {spec}')
+            return f'{scheme}:/' + os.path.normpath(path).lstrip('/')
+        case 'ssh':
+            return parse_ssh_domain_address(spec)
+        case 'podman' | 'docker' | 'distrobox' | 'toolbox' | 'k8s' | 'incus' | 'lxd':
+            return parse_container_domain_address(scheme, spec)
+        case 'exec':
+            return parse_exec_domain_address(spec)
+        case 'tcp':
+            raise ValueError(f'Domains using {scheme} are not supported yet: {spec}')
+    raise ValueError(f'Unknown type of domain: {scheme} in the address: {spec}')
 
 
 def store_multiple(val: str, current_val: Container[str]) -> Iterable[tuple[str, str]]:
@@ -1401,12 +1565,17 @@ def symbol_map_parser(val: str, min_size: int = 2) -> Iterable[tuple[tuple[int, 
         yield (a, b), family
 
 
-def symbol_map(val: str) -> Iterable[tuple[tuple[int, int], str]]:
-    yield from symbol_map_parser(val)
+# Later symbol_map and narrow_symbols rules override earlier overlapping ones, so
+# a repeated range is removed from current_val to be re-added at its end.
+def symbol_map(val: str, current_val: dict[tuple[int, int], str]) -> Iterable[tuple[tuple[int, int], str]]:
+    for x, y in symbol_map_parser(val):
+        current_val.pop(x, None)
+        yield x, y
 
 
-def narrow_symbols(val: str) -> Iterable[tuple[tuple[int, int], int]]:
+def narrow_symbols(val: str, current_val: dict[tuple[int, int], int]) -> Iterable[tuple[tuple[int, int], int]]:
     for x, y in symbol_map_parser(val, min_size=1):
+        current_val.pop(x, None)
         yield x, int(y or 1)
 
 
@@ -1654,6 +1823,7 @@ class KeyboardMode:
     on_unknown: OnUnknown = get_args(OnUnknown)[0]
     on_action: OnAction = get_args(OnAction)[0]
     sequence_keys: list[defines.KeyEvent] | None = None
+    key_hint_deadline: float | None = None
     timeout: float = 0.0
     timeout_timer_id: int | None = None
 
@@ -1689,8 +1859,17 @@ def parse_options_for_map(val: str) -> tuple[KeyMapOptions, str]:
     expecting_arg = ''
     ans = KeyMapOptions()
     s = Shlex(val)
-    while (tok := s.next_word())[0] > -1:
-        x = tok[1]
+    while True:
+        try:
+            pos, x = s.next_word()
+        except ValueError:
+            # The key being mapped can be a quote or a backslash, which on its
+            # own is not a valid shell word
+            if expecting_arg or val.startswith('--', s.word_start):
+                raise
+            return ans, val[s.word_start :]
+        if pos < 0:
+            break
         if expecting_arg:
             object.__setattr__(ans, expecting_arg, key_map_option_converters[expecting_arg](x))
             expecting_arg = ''
@@ -1705,7 +1884,7 @@ def parse_options_for_map(val: str) -> tuple[KeyMapOptions, str]:
                 object.__setattr__(ans, k, key_map_option_converters[k](v))
                 expecting_arg = ''
         else:
-            return ans, val[tok[0] :]
+            return ans, val[pos:]
     return ans, ''
 
 
@@ -1843,46 +2022,38 @@ class EasingFunction(NamedTuple):
         parts = params.split(',')
         if len(parts) < 2:
             raise ValueError('Must specify at least two points for the linear easing function')
-        xaxis: list[float] = []
+        positions: list[float | None] = []
         yaxis: list[float] = []
-
-        def balance(end: float) -> None:
-            extra = len(yaxis) - len(xaxis)
-            if extra <= 0:
-                return
-            start = xaxis[-1] if xaxis else 0.0
-            delta = (end - start) / max(1, extra - 1)
-            if delta <= 0.0:
-                raise ValueError(f'Linear easing curve must have strictly increasing points: {params} does not')
-            if xaxis:
-                for i in range(extra):
-                    xaxis.append(start + (i + 1) * delta)
-            else:
-                for i in range(extra):
-                    xaxis.append(i * delta)
-
-        def add_point(y: float, x: float | None = None) -> None:
-            if x is None:
-                yaxis.append(y)
-            else:
-                x = unit_float(x)
-                balance(x)
-                xaxis.append(x)
-                yaxis.append(y)
-
         for r in parts:
             points = r.strip().split()
+            if len(points) > 3:
+                raise ValueError(f'{r} has too many points for a linear easing curve parameter')
             y = unit_float(points[0])
             if len(points) == 1:
-                add_point(y)
-            elif len(points) == 2:
-                add_point(y, percent(points[1]))
-            elif len(points) == 3:
-                add_point(y, percent(points[1]))
-                add_point(y, percent(points[2]))
-            else:
-                raise ValueError(f'{r} has too many points for a linear easing curve parameter')
-        balance(1)
+                positions.append(None)
+                yaxis.append(y)
+            for x in points[1:]:
+                positions.append(unit_float(percent(x)))
+                yaxis.append(y)
+        # https://www.w3.org/TR/css-easing-2/#linear-easing-function-parsing
+        # the first point defaults to 0 and the last to 1, a position is never
+        # less than an earlier one and runs of points without a position are
+        # spaced evenly between their neighbors
+        if positions[0] is None:
+            positions[0] = 0.0
+        if positions[-1] is None:
+            positions[-1] = 1.0
+        xaxis: list[float] = []
+        run_start = 0
+        for i, x in enumerate(positions):
+            if x is None:
+                continue
+            if xaxis:
+                x = max(x, xaxis[-1])
+                prev, n = xaxis[-1], i - run_start + 1
+                xaxis.extend(prev + (x - prev) * k / n for k in range(1, n))
+            xaxis.append(x)
+            run_start = i + 1
         return cls(type='linear', linear_x=tuple(xaxis), linear_y=tuple(yaxis))
 
     @classmethod
